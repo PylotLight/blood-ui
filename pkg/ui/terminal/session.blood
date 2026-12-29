@@ -28,6 +28,14 @@ pub const EDGE_SCROLL_INTERVAL_NS: u64 = 50_000_000u64
 /// Maximum number of lines scrolled per drag-selection edge auto-scroll step.
 pub const EDGE_SCROLL_MAX_LINES: u64 = 3u64
 
+/// Modifier that opens a clicked link.
+@derive(Copy, Eq, Hash, Show)
+pub enum LinkModifier {
+    Cmd,
+    Opt,
+    Ctrl,
+}
+
 /// Active find-bar overlay state.
 @derive(Eq, Show)
 pub struct FindBar {
@@ -36,6 +44,9 @@ pub struct FindBar {
     active: u64,
     case_sensitive: bool,
     all_selected: bool = false,
+    whole_word: bool = false,
+    regex: bool = false,
+    regex_error: bool = false,
 }
 
 /// Active safe-paste confirmation dialog state.
@@ -131,6 +142,7 @@ pub enum PaneAction {
     TitleChanged(str),
     CwdChanged(str),
     OscExt(vt.OscExtEvent),
+    PromptMark(vt.PromptEvent),
     TmuxControl(vt.TmuxCcEvent),
 }
 
@@ -176,12 +188,17 @@ pub struct PaneState {
     priv safepaste_held_mouse: Option<vt.MouseButton> = .None,
     find_dirty: bool,
     find_dirty_since_ns: u64,
+    find_history: Vec<str> = [],
+    find_history_pos: Option<u64> = .None,
+    find_history_draft: str = "",
     drag: DragState,
     priv drag_last_x_pt: f32,
     priv drag_last_y_pt: f32,
     priv last_edge_scroll_ns: Option<u64>,
     last_mouse_cell: Option<(u64, u64)>,
     hover: Option<HoverLink>,
+    pub link_clicks_enabled: bool = true,
+    pub link_modifier: LinkModifier = .Cmd,
     ime: ImeState,
     priv password_input: bool,
     last_activity_ns: u64,
@@ -1340,8 +1357,9 @@ priv fn se_drain_vt_events(mut state: PaneState, mut actions: Vec<PaneAction>) {
             .TmuxControl(tm) => {
                 actions.push(PaneAction.TmuxControl(move tm))
             }
-            .PromptMark(_) => {
+            .PromptMark(ev) => {
                 state.snap_dirty = true
+                actions.push(PaneAction.PromptMark(ev))
             }
             .IconTitle(_) => {}
         }
@@ -1665,20 +1683,191 @@ priv fn se_pixel_size(metrics: CellMetrics, size: vt.GridSize) -> Option<vt.Pixe
     if w == 0u32 || h == 0u32 { .None } else { .Some(vt.PixelSize.new(w, h)) }
 }
 
-priv fn se_run_search(term: vt.Terminal, query: str, case_sensitive: bool) -> Vec<vt.SearchMatch> {
-    if query.len() == 0u64 {
-        return Vec.new<vt.SearchMatch>()
+priv struct SeSearchOutcome {
+    matches: Vec<vt.SearchMatch>,
+    regex_error: bool,
+}
+
+priv fn se_regex_escape_literal(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\\' || b == '.' || b == '+' || b == '*' || b == '?' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '^' || b == '$' || b == '|' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1u64
     }
-    if case_sensitive {
-        match term.modes.screen {
-            .Primary => vt.search_find_all(term.primary, query),
-            .Alternate => vt.search_find_all(term.alt, query),
+    out.into_str_lossy()
+}
+
+priv fn se_search_row_meta(term: vt.Terminal, abs_row: u64) -> vt.RowMeta {
+    match term.modes.screen {
+        .Primary => term.primary.row_meta(abs_row),
+        .Alternate => term.alt.row_meta(abs_row),
+    }
+}
+
+priv fn se_search_row_cols(term: vt.Terminal, abs_row: u64) -> u64 {
+    let meta: vt.RowMeta = se_search_row_meta(term, abs_row)
+    vt.line_size_effective_cols(term.cols(), meta.line_size())
+}
+
+priv fn se_search_line_matches(
+    line: str,
+    term: vt.Terminal,
+    first_row: u64,
+    last_row: u64,
+    matcher: regex.Matcher,
+    mut out: Vec<vt.SearchMatch>,
+) {
+    let n: u64 = line.len()
+    if n == 0u64 {
+        return
+    }
+    let cols: u64 = term.cols()
+    let method: ui.tokens.WidthMethod = term.width_method()
+    let byte_row: Vec<u64> = Vec.with_capacity<u64>(n)
+    let byte_col_start: Vec<u64> = Vec.with_capacity<u64>(n)
+    let byte_col_end: Vec<u64> = Vec.with_capacity<u64>(n)
+    let cur_row: u64 = first_row
+    let cur_col: u64 = 0u64
+    let row_limit: u64 = se_search_row_cols(term, cur_row)
+    let at: u64 = 0u64
+    while at < n {
+        let end_raw: u64 = std.text.cluster_bounded(line, at, n).end
+        let end: u64 = if end_raw <= at { at + 1u64 } else if end_raw > n { n } else { end_raw }
+        let w_raw: u64 = ui.tokens.cluster_width_with(line, at, end, method)
+        let w: u64 = if w_raw == 0u64 { 1u64 } else { w_raw }
+        if cur_row < last_row && (cur_col >= row_limit || cur_col + w > row_limit) {
+            cur_row += 1u64
+            cur_col = 0u64
+            row_limit = se_search_row_cols(term, cur_row)
         }
-    } else {
-        match term.modes.screen {
-            .Primary => vt.search_find_all_icase(term.primary, query),
-            .Alternate => vt.search_find_all_icase(term.alt, query),
+        let c_end_raw: u64 = cur_col + w
+        let c_end: u64 = if c_end_raw > row_limit { row_limit } else { c_end_raw }
+        let safe_end: u64 = if c_end <= cur_col { cur_col + 1u64 } else { c_end }
+        let b: u64 = at
+        while b < end {
+            byte_row.push(cur_row)
+            byte_col_start.push(cur_col)
+            byte_col_end.push(safe_end)
+            b += 1u64
         }
+        cur_col = safe_end
+        at = end
+    }
+    let spans: buf<regex.Span> = regex.find_all(matcher, line)
+    let si: u64 = 0u64
+    while si < spans.len() {
+        let sp: regex.Span = spans.get(si)
+        si += 1u64
+        if sp.hi <= sp.lo {
+            continue
+        }
+        let lo: u64 = sp.lo
+        let hi_idx: u64 = sp.hi - 1u64
+        if lo >= byte_row.len() || hi_idx >= byte_row.len() {
+            continue
+        }
+        let start_row: u64 = byte_row[lo]
+        let start_col: u64 = byte_col_start[lo]
+        let end_row: u64 = byte_row[hi_idx]
+        let end_col_on_row: u64 = byte_col_end[hi_idx]
+        let end_col: u64 = (end_row - start_row) * cols + end_col_on_row
+        if end_col <= start_col {
+            continue
+        }
+        out.push(vt.SearchMatch { abs_row: start_row, start_col, end_col })
+    }
+}
+
+priv fn se_search_regex(term: vt.Terminal, matcher: regex.Matcher) -> Vec<vt.SearchMatch> {
+    let out: Vec<vt.SearchMatch> = Vec.new<vt.SearchMatch>()
+    let total: u64 = term.total_rows()
+    if total == 0u64 {
+        return out
+    }
+    let plain: str = term.format_plain(total)
+    let n: u64 = plain.len()
+    let row: u64 = 0u64
+    let line_start: u64 = 0u64
+    while line_start <= n && row < total {
+        let line_end: u64 = std.text.find_byte_in(plain, line_start, n, 10u8)
+        let first_row: u64 = row
+        while row + 1u64 < total && se_search_row_meta(term, row).is_wrapped() {
+            row += 1u64
+        }
+        let last_row: u64 = row
+        row += 1u64
+        se_search_line_matches(plain[line_start..line_end], term, first_row, last_row, matcher, mut out)
+        if line_end >= n {
+            break
+        }
+        line_start = line_end + 1u64
+    }
+    out
+}
+
+priv fn se_run_search(
+    term: vt.Terminal,
+    query: str,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+) -> SeSearchOutcome {
+    if query.len() == 0u64 {
+        return SeSearchOutcome { matches: Vec.new<vt.SearchMatch>(), regex_error: false }
+    }
+    if !whole_word && !regex_mode {
+        let matches: Vec<vt.SearchMatch> = if case_sensitive {
+            match term.modes.screen {
+                .Primary => vt.search_find_all(term.primary, query),
+                .Alternate => vt.search_find_all(term.alt, query),
+            }
+        } else {
+            match term.modes.screen {
+                .Primary => vt.search_find_all_icase(term.primary, query),
+                .Alternate => vt.search_find_all_icase(term.alt, query),
+            }
+        }
+        return SeSearchOutcome { matches, regex_error: false }
+    }
+    let base: str = if regex_mode { query.clone() } else { se_regex_escape_literal(query) }
+    let pattern: str = if case_sensitive { base } else { std.text.concat("(?i)", base) }
+    let matcher_res: Result<regex.Matcher, regex.Refused> = try {
+        .Ok(regex.Matcher.compile(pattern, unicode: true, word: whole_word, budget: .Runtime)?)
+    } catch {
+        err => .Err(err),
+    }
+    let matcher: regex.Matcher = match move matcher_res {
+        .Ok(m) => m,
+        .Err(_) => return SeSearchOutcome { matches: Vec.new<vt.SearchMatch>(), regex_error: true },
+    }
+    let matches: Vec<vt.SearchMatch> = se_search_regex(term, matcher)
+    SeSearchOutcome { matches, regex_error: false }
+}
+
+priv fn se_make_find_bar(
+    move query: str,
+    move matches: Vec<vt.SearchMatch>,
+    active: u64,
+    case_sensitive: bool,
+    all_selected: bool,
+    whole_word: bool,
+    regex_mode: bool,
+    regex_error: bool,
+) -> FindBar {
+    FindBar {
+        query,
+        matches,
+        active,
+        case_sensitive,
+        all_selected,
+        whole_word,
+        regex: regex_mode,
+        regex_error,
     }
 }
 
@@ -1709,20 +1898,130 @@ priv fn se_refresh_find_if_open(mut state: PaneState) {
             } else {
                 .None
             }
-            let matches: Vec<vt.SearchMatch> = se_run_search(state.term, fb.query, fb.case_sensitive)
-            let active: u64 = se_pick_active_match(matches.view_of(), prev_pos)
+            let outcome: SeSearchOutcome = se_run_search(state.term, fb.query, fb.case_sensitive, fb.whole_word, fb.regex)
+            let active: u64 = se_pick_active_match(outcome.matches.view_of(), prev_pos)
             let keep_sel: bool = fb.all_selected && fb.query.len() > 0u64
-            state.overlay = Overlay.Find(FindBar {
-                query: fb.query,
-                matches: move matches,
+            state.overlay = Overlay.Find(se_make_find_bar(
+                fb.query,
+                move outcome.matches,
                 active,
-                case_sensitive: fb.case_sensitive,
-                all_selected: keep_sel,
-            })
+                fb.case_sensitive,
+                keep_sel,
+                fb.whole_word,
+                fb.regex,
+                outcome.regex_error,
+            ))
         }
         other => {
             state.overlay = move other
         }
+    }
+}
+
+priv fn se_apply_find_flags(
+    mut state: PaneState,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex_mode: bool,
+) {
+    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
+    match move prev {
+        .Find(fb) => {
+            let keep_sel: bool = fb.all_selected && fb.query.len() > 0u64
+            if state.sync_hold_since_ns is .Some(_) {
+                state.find_dirty = true
+                state.overlay = Overlay.Find(se_make_find_bar(
+                    fb.query,
+                    Vec.new<vt.SearchMatch>(),
+                    0u64,
+                    case_sensitive,
+                    keep_sel,
+                    whole_word,
+                    regex_mode,
+                    false,
+                ))
+                state.dirty = true
+                return
+            }
+            let outcome: SeSearchOutcome = se_run_search(state.term, fb.query, case_sensitive, whole_word, regex_mode)
+            let first_row: Option<u64> = if outcome.matches.len() > 0u64 { .Some(outcome.matches[0u64].abs_row) } else { .None }
+            state.find_dirty = false
+            state.deferred_find_flush = false
+            state.overlay = Overlay.Find(se_make_find_bar(
+                fb.query,
+                move outcome.matches,
+                0u64,
+                case_sensitive,
+                keep_sel,
+                whole_word,
+                regex_mode,
+                outcome.regex_error,
+            ))
+            if first_row is .Some(abs_r) {
+                se_ensure_abs_row_visible(mut state, abs_r)
+                se_request_snapshot(mut state)
+            } else {
+                state.dirty = true
+            }
+        }
+        other => {
+            state.find_dirty = false
+            state.deferred_find_flush = false
+            state.overlay = move other
+        }
+    }
+}
+
+priv fn se_push_find_history(mut state: PaneState, query: str) {
+    if query.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < state.find_history.len() {
+        if state.find_history[i] == query {
+            let _ = state.find_history.try_remove(i)
+            break
+        }
+        i += 1u64
+    }
+    state.find_history.push(query.clone())
+    while state.find_history.len() > 50u64 {
+        state.find_history.drop_front(1u64)
+    }
+}
+
+priv fn se_find_history_prev(mut state: PaneState) {
+    let n: u64 = state.find_history.len()
+    if n == 0u64 {
+        return
+    }
+    let next_pos: u64 = match state.find_history_pos {
+        .None => {
+            state.find_history_draft = match state.overlay {
+                .Find(fb) => fb.query.clone(),
+                _ => "",
+            }
+            n - 1u64
+        }
+        .Some(pos) => if pos > 0u64 { pos - 1u64 } else { 0u64 },
+    }
+    state.find_history_pos = .Some(next_pos)
+    let q: str = state.find_history[next_pos].clone()
+    se_set_find_query_raw(mut state, q)
+}
+
+priv fn se_find_history_next(mut state: PaneState) {
+    let n: u64 = state.find_history.len()
+    let .Some(pos) = state.find_history_pos else { return }
+    if pos + 1u64 < n {
+        let next_pos: u64 = pos + 1u64
+        state.find_history_pos = .Some(next_pos)
+        let q: str = state.find_history[next_pos].clone()
+        se_set_find_query_raw(mut state, q)
+    } else {
+        state.find_history_pos = .None
+        let draft: str = state.find_history_draft.clone()
+        se_set_find_query_raw(mut state, draft)
     }
 }
 
@@ -2230,13 +2529,16 @@ priv fn se_set_find_all_selected(mut state: PaneState, selected: bool) {
             if fb.all_selected != next {
                 state.dirty = true
             }
-            state.overlay = Overlay.Find(FindBar {
-                query: fb.query,
-                matches: fb.matches,
-                active: fb.active,
-                case_sensitive: fb.case_sensitive,
-                all_selected: next,
-            })
+            state.overlay = Overlay.Find(se_make_find_bar(
+                fb.query,
+                fb.matches,
+                fb.active,
+                fb.case_sensitive,
+                next,
+                fb.whole_word,
+                fb.regex,
+                fb.regex_error,
+            ))
         }
         other => {
             state.overlay = move other
@@ -2264,8 +2566,24 @@ priv fn se_handle_find_key(mut state: PaneState, ev: vt.KeyEvent) {
     }
     if ev.key is vt.Key.Enter {
         if !has_cmd_mod {
+            match state.overlay {
+                .Find(fb) => if fb.query.len() > 0u64 { se_push_find_history(mut state, fb.query.clone()) },
+                _ => {}
+            }
             let dir: i64 = if ev.mods.shift { -1i64 } else { 1i64 }
             state.find_next(dir)
+        }
+        return
+    }
+    if ev.key is vt.Key.Up {
+        if !has_cmd_mod && !ev.mods.shift {
+            se_find_history_prev(mut state)
+        }
+        return
+    }
+    if ev.key is vt.Key.Down {
+        if !has_cmd_mod && !ev.mods.shift {
+            se_find_history_next(mut state)
         }
         return
     }
@@ -2292,9 +2610,19 @@ priv fn se_handle_find_key(mut state: PaneState, ev: vt.KeyEvent) {
         _ => {}
     }
     if ev.key is vt.Key.Char(cp) {
-        if ev.mods.alt && !ev.mods.ctrl && !ev.mods.super_key && (cp == 99u32 || cp == 67u32) {
-            state.toggle_find_case()
-            return
+        if ev.mods.alt && !ev.mods.ctrl && !ev.mods.super_key {
+            if cp == 99u32 || cp == 67u32 {
+                state.toggle_find_case()
+                return
+            }
+            if cp == 119u32 || cp == 87u32 {
+                state.toggle_find_whole_word()
+                return
+            }
+            if cp == 114u32 || cp == 82u32 {
+                state.toggle_find_regex()
+                return
+            }
         }
         let is_primary: bool = match state.platform {
             .MacOs => ev.mods.super_key && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift,
@@ -3201,8 +3529,12 @@ pub fn PaneState.handle_input(
             let col: u64 = se_remap_ptr_col(state, row, raw_col)
             se_note_activity(mut state, now_ns)
             let modes: vt.Modes = state.term.modes()
-            let wants_open: bool = (button is vt.MouseButton.Left)
-                && (mods.super_key || (mods.ctrl && (modes.mouse_tracking is vt.MouseTracking.None)))
+            let modifier_ok: bool = match state.link_modifier {
+                .Cmd => mods.super_key,
+                .Opt => mods.alt,
+                .Ctrl => mods.ctrl,
+            }
+            let wants_open: bool = state.link_clicks_enabled && (button is vt.MouseButton.Left) && modifier_ok
             if wants_open {
                 if se_detect_link_at_cell(state, row, col) is .Some(found) {
                     actions.push(PaneAction.OpenLink(found.target))
@@ -3446,7 +3778,7 @@ pub fn PaneState.handle_input(
                 state.scrollbar = fade_or_hide_scrollbar(state, now_ns)
                 state.dirty = true
             }
-            let next_hover: Option<HoverLink> = if in_scrollbar { .None } else { se_detect_link_at_cell(state, row, col) }
+            let next_hover: Option<HoverLink> = if in_scrollbar || !state.link_clicks_enabled { .None } else { se_detect_link_at_cell(state, row, col) }
             if state.hover != next_hover {
                 state.hover = move next_hover
                 state.dirty = true
@@ -3619,19 +3951,33 @@ pub fn PaneState.handle_input(
                 .Find(fb) => fb.case_sensitive,
                 _ => false,
             }
+            let whole_word: bool = match state.overlay {
+                .Find(fb) => fb.whole_word,
+                _ => false,
+            }
+            let regex_mode: bool = match state.overlay {
+                .Find(fb) => fb.regex,
+                _ => false,
+            }
+            state.find_history_pos = .None
+            state.find_history_draft = ""
             let selected: str = se_prefill_selected_text(state)
             if se_is_prefillable_find_query(selected) {
                 if state.sync_hold_since_ns is .Some(_) {
                     state.find_dirty = true
                     state.find_dirty_since_ns = now_ns
-                    state.overlay = Overlay.Find(FindBar {
-                        query: move selected,
-                        matches: Vec.new<vt.SearchMatch>(),
-                        active: 0u64,
+                    state.overlay = Overlay.Find(se_make_find_bar(
+                        move selected,
+                        Vec.new<vt.SearchMatch>(),
+                        0u64,
                         case_sensitive,
-                    })
+                        false,
+                        whole_word,
+                        regex_mode,
+                        false,
+                    ))
                 } else {
-                    let matches: Vec<vt.SearchMatch> = se_run_search(state.term, selected, case_sensitive)
+                    let outcome: SeSearchOutcome = se_run_search(state.term, selected, case_sensitive, whole_word, regex_mode)
                     let anchor_pos: Option<(u64, u64)> = match state.selection {
                         .Some(sel) => {
                             let (sa, _) = sel.ordered()
@@ -3639,25 +3985,33 @@ pub fn PaneState.handle_input(
                         }
                         .None => .None,
                     }
-                    let active: u64 = se_pick_active_match(matches.view_of(), anchor_pos)
+                    let active: u64 = se_pick_active_match(outcome.matches.view_of(), anchor_pos)
                     state.find_dirty = false
                     state.deferred_find_flush = false
-                    state.overlay = Overlay.Find(FindBar {
-                        query: move selected,
-                        matches: move matches,
+                    state.overlay = Overlay.Find(se_make_find_bar(
+                        move selected,
+                        move outcome.matches,
                         active,
                         case_sensitive,
-                    })
+                        false,
+                        whole_word,
+                        regex_mode,
+                        outcome.regex_error,
+                    ))
                 }
             } else {
                 state.find_dirty = false
                 state.deferred_find_flush = false
-                state.overlay = Overlay.Find(FindBar {
-                    query: "",
-                    matches: Vec.new<vt.SearchMatch>(),
-                    active: 0u64,
+                state.overlay = Overlay.Find(se_make_find_bar(
+                    "",
+                    Vec.new<vt.SearchMatch>(),
+                    0u64,
                     case_sensitive,
-                })
+                    false,
+                    whole_word,
+                    regex_mode,
+                    false,
+                ))
             }
             state.dirty = true
         }
@@ -3739,8 +4093,71 @@ pub fn PaneState.cancel_overlay(mut state: PaneState) {
     state.find_dirty = false
     state.deferred_find_flush = false
     state.safepaste_held_mouse = .None
+    match state.overlay {
+        .Find(fb) => {
+            if fb.query.len() > 0u64 {
+                se_push_find_history(mut state, fb.query.clone())
+            }
+        }
+        _ => {}
+    }
+    state.find_history_pos = .None
+    state.find_history_draft = ""
     if !(state.overlay is Overlay.None) {
         state.overlay = Overlay.None
+        state.dirty = true
+    }
+}
+
+priv fn se_set_find_query_raw(mut state: PaneState, query: str) {
+    if state.overlay is Overlay.SafePaste(_) {
+        return
+    }
+    let case_sensitive: bool = match state.overlay {
+        .Find(fb) => fb.case_sensitive,
+        _ => false,
+    }
+    let whole_word: bool = match state.overlay {
+        .Find(fb) => fb.whole_word,
+        _ => false,
+    }
+    let regex_mode: bool = match state.overlay {
+        .Find(fb) => fb.regex,
+        _ => false,
+    }
+    if state.sync_hold_since_ns is .Some(_) {
+        state.find_dirty = true
+        state.overlay = Overlay.Find(se_make_find_bar(
+            query.clone(),
+            Vec.new<vt.SearchMatch>(),
+            0u64,
+            case_sensitive,
+            false,
+            whole_word,
+            regex_mode,
+            false,
+        ))
+        state.dirty = true
+        return
+    }
+    let outcome: SeSearchOutcome = se_run_search(state.term, query, case_sensitive, whole_word, regex_mode)
+    let first_row: Option<u64> = if outcome.matches.len() > 0u64 { .Some(outcome.matches[0u64].abs_row) } else { .None }
+    state.find_dirty = false
+    state.deferred_find_flush = false
+    state.overlay = Overlay.Find(se_make_find_bar(
+        query.clone(),
+        move outcome.matches,
+        0u64,
+        case_sensitive,
+        false,
+        whole_word,
+        regex_mode,
+        outcome.regex_error,
+    ))
+    if first_row is .Some(abs_r) {
+        se_ensure_abs_row_visible(mut state, abs_r)
+        se_request_snapshot(mut state)
+    } else {
         state.dirty = true
     }
 }
@@ -3750,85 +4167,33 @@ pub fn PaneState.cancel_overlay(mut state: PaneState) {
 /// until the snapshot publishes so live unpublished text is neither matched nor scrolled to.
 /// A no-op while `Overlay.SafePaste(_)` is open: leaves the find query and `dirty` unchanged.
 pub fn PaneState.set_find_query(mut state: PaneState, query: str) {
-    if state.overlay is Overlay.SafePaste(_) {
-        return
-    }
-    let case_sensitive: bool = match state.overlay {
-        .Find(fb) => fb.case_sensitive,
-        _ => false,
-    }
-    if state.sync_hold_since_ns is .Some(_) {
-        state.find_dirty = true
-        state.overlay = Overlay.Find(FindBar {
-            query: query.clone(),
-            matches: Vec.new<vt.SearchMatch>(),
-            active: 0u64,
-            case_sensitive,
-        })
-        state.dirty = true
-        return
-    }
-    let matches: Vec<vt.SearchMatch> = se_run_search(state.term, query, case_sensitive)
-    let first_row: Option<u64> = if matches.len() > 0u64 { .Some(matches[0u64].abs_row) } else { .None }
-    state.find_dirty = false
-    state.deferred_find_flush = false
-    state.overlay = Overlay.Find(FindBar {
-        query: query.clone(),
-        matches: move matches,
-        active: 0u64,
-        case_sensitive,
-    })
-    if first_row is .Some(abs_r) {
-        se_ensure_abs_row_visible(mut state, abs_r)
-        se_request_snapshot(mut state)
-    } else {
-        state.dirty = true
-    }
+    state.find_history_pos = .None
+    state.find_history_draft = query.clone()
+    se_set_find_query_raw(mut state, query)
 }
 
 /// Toggles case sensitivity on the active find bar and refreshes its match list (deferred while
 /// DEC 2026 synchronized output is holding the snapshot).
 pub fn PaneState.toggle_find_case(mut state: PaneState) {
-    let prev: Overlay = std.mem.replace(mut state.overlay, Overlay.None)
-    match move prev {
-        .Find(fb) => {
-            let next_cs: bool = !fb.case_sensitive
-            let keep_sel: bool = fb.all_selected && fb.query.len() > 0u64
-            if state.sync_hold_since_ns is .Some(_) {
-                state.find_dirty = true
-                state.overlay = Overlay.Find(FindBar {
-                    query: fb.query,
-                    matches: Vec.new<vt.SearchMatch>(),
-                    active: 0u64,
-                    case_sensitive: next_cs,
-                    all_selected: keep_sel,
-                })
-                state.dirty = true
-                return
-            }
-            let matches: Vec<vt.SearchMatch> = se_run_search(state.term, fb.query, next_cs)
-            let first_row: Option<u64> = if matches.len() > 0u64 { .Some(matches[0u64].abs_row) } else { .None }
-            state.find_dirty = false
-            state.deferred_find_flush = false
-            state.overlay = Overlay.Find(FindBar {
-                query: fb.query,
-                matches: move matches,
-                active: 0u64,
-                case_sensitive: next_cs,
-                all_selected: keep_sel,
-            })
-            if first_row is .Some(abs_r) {
-                se_ensure_abs_row_visible(mut state, abs_r)
-                se_request_snapshot(mut state)
-            } else {
-                state.dirty = true
-            }
-        }
-        other => {
-            state.find_dirty = false
-            state.deferred_find_flush = false
-            state.overlay = move other
-        }
+    match state.overlay {
+        .Find(fb) => se_apply_find_flags(mut state, !fb.case_sensitive, fb.whole_word, fb.regex),
+        _ => {}
+    }
+}
+
+/// Toggles whole-word matching on the active find bar and refreshes its match list.
+pub fn PaneState.toggle_find_whole_word(mut state: PaneState) {
+    match state.overlay {
+        .Find(fb) => se_apply_find_flags(mut state, fb.case_sensitive, !fb.whole_word, fb.regex),
+        _ => {}
+    }
+}
+
+/// Toggles regular-expression matching on the active find bar and refreshes its match list.
+pub fn PaneState.toggle_find_regex(mut state: PaneState) {
+    match state.overlay {
+        .Find(fb) => se_apply_find_flags(mut state, fb.case_sensitive, fb.whole_word, !fb.regex),
+        _ => {}
     }
 }
 
@@ -3845,13 +4210,16 @@ pub fn PaneState.find_next(mut state: PaneState, dir: i64) {
             let keep_sel: bool = fb.all_selected && fb.query.len() > 0u64
             let n: u64 = fb.matches.len()
             if n == 0u64 {
-                state.overlay = Overlay.Find(FindBar {
-                    query: fb.query,
-                    matches: fb.matches,
-                    active: 0u64,
-                    case_sensitive: fb.case_sensitive,
-                    all_selected: keep_sel,
-                })
+                state.overlay = Overlay.Find(se_make_find_bar(
+                    fb.query,
+                    fb.matches,
+                    0u64,
+                    fb.case_sensitive,
+                    keep_sel,
+                    fb.whole_word,
+                    fb.regex,
+                    fb.regex_error,
+                ))
                 return
             }
             let cur: u64 = if fb.active >= n { 0u64 } else { fb.active }
@@ -3861,13 +4229,16 @@ pub fn PaneState.find_next(mut state: PaneState, dir: i64) {
                 (cur + 1u64) % n
             }
             let target_row: u64 = fb.matches[next_active].abs_row
-            state.overlay = Overlay.Find(FindBar {
-                query: fb.query,
-                matches: fb.matches,
-                active: next_active,
-                case_sensitive: fb.case_sensitive,
-                all_selected: keep_sel,
-            })
+            state.overlay = Overlay.Find(se_make_find_bar(
+                fb.query,
+                fb.matches,
+                next_active,
+                fb.case_sensitive,
+                keep_sel,
+                fb.whole_word,
+                fb.regex,
+                fb.regex_error,
+            ))
             se_ensure_abs_row_visible(mut state, target_row)
             se_request_snapshot(mut state)
         }

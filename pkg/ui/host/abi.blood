@@ -12,6 +12,11 @@ pub const QUIT_APP: u32 = 1u32
 /// `mods` bit 0 and `a` are `1` when visible windows exist, `0` otherwise.
 pub const EV_REOPEN: u32 = 19u32
 
+/// `EV_MENU` `a` values for host menu bar actions (`UI_MENU_ACTION_*` in `ui_host_abi.h`).
+pub const MENU_ACTION_SETTINGS: i32 = 1i32
+pub const MENU_ACTION_TOGGLE_QUICK: i32 = 2i32
+pub const MENU_ACTION_UPDATE: i32 = 3i32
+
 /// Generic haptic patterns (`UI_HAPTIC_*` in `ui_host_abi.h`).
 pub const HAPTIC_ALIGNMENT: u32 = 0u32
 pub const HAPTIC_LEVEL_CHANGE: u32 = 1u32
@@ -172,6 +177,11 @@ pub const CAP_IME: u64 = 16384u64
 
 /// Full capability mask reported by the macOS Metal host (`bits 0..=14`, including `A11Y` and `IME`).
 pub const CAP_MAC_ALL: u64 = 0x7FFFu64
+
+/// `WindowHost.hotkey_permission` results for modifier-only triggers.
+pub const HOTKEY_PERMISSION_UNSUPPORTED: u64 = 0u64
+pub const HOTKEY_PERMISSION_GRANTED: u64 = 1u64
+pub const HOTKEY_PERMISSION_DENIED: u64 = 2u64
 
 /// Bitmask of optional native host capabilities reported by `WindowHost.capabilities()` (8 bytes, align 8).
 @repr(C, nopad) @derive(Eq, Show, std.Default, abi.C, Copy)
@@ -512,6 +522,17 @@ pub extern service WindowHost {
     /// values in `0..=65535`. Returns `1` on success, or `0` on an invalid/closed host, rejected
     /// slot/syntax/limit, or when unsupported (e.g. Linux/Windows).
     fn font_features(host: u64, face: u64, features: [u8]) -> u64 = "blood_ui_font_features"
+
+    // --- Panel animation and modifier-only hotkey permission (macOS; return 0 elsewhere) ---
+    /// Enables or disables the native floating-panel show/hide slide+fade animation
+    /// (`duration_ms` 0 disables; macOS respects Reduce Motion). Returns 1 when accepted.
+    fn set_panel_animation(host: u64, duration_ms: u64) -> u64 = "blood_ui_set_panel_animation"
+    /// Queries (and optionally requests, when `request != 0`) the OS permission needed for
+    /// modifier-only double-tap hotkeys (`mods` = `UI_MOD_OPT`). Returns `HOTKEY_PERMISSION_*`.
+    fn hotkey_permission(host: u64, mods: u64, request: u64) -> u64 = "blood_ui_hotkey_permission"
+    /// When `enabled` is non-zero, the macOS host routes the next key events directly to Blood
+    /// instead of the menu bar or IME (used by the shortcut recorder). Returns 1 when accepted.
+    fn set_key_capture(host: u64, enabled: u64) -> u64 = "blood_ui_set_key_capture"
 }
 
 /// Raw native-pointer binding for `Window.bind_external`. Kept separate from `WindowHost`
@@ -544,7 +565,7 @@ priv fn host_abi_c_protos() -> str {
 }
 
 /// `ui_host_abi_gen.h`: the C declarations for `DisplayMetrics`, `A11yNode`, `ImeCursor`, and
-/// the 59 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
+/// the 62 `WindowHost` `blood_ui_*` prototypes, derived from Blood via `@derive(abi.C)`.
 /// `window_host_tests.blood` verifies the checked-in header matches this output byte-for-byte.
 pub fn host_abi_c_header() -> str {
     let dm: Option<ui.DisplayMetrics> = .None

@@ -2409,6 +2409,15 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
+uint64_t blood_ui_set_panel_animation(uint64_t host, uint64_t duration_ms) {
+    (void)host; (void)duration_ms; return 0uLL;
+}
+uint64_t blood_ui_hotkey_permission(uint64_t host, uint64_t mods, uint64_t request) {
+    (void)host; (void)mods; (void)request; return 0uLL;
+}
+uint64_t blood_ui_set_key_capture(uint64_t host, uint64_t enabled) {
+    (void)host; (void)enabled; return 0uLL;
+}
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_linux_in_live_cb) return;
     int timeout = wait_ms > 2000uLL ? 2000 : (int)wait_ms;
@@ -2722,6 +2731,15 @@ uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
 uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
+}
+uint64_t blood_ui_set_panel_animation(uint64_t host, uint64_t duration_ms) {
+    (void)host; (void)duration_ms; return 0uLL;
+}
+uint64_t blood_ui_hotkey_permission(uint64_t host, uint64_t mods, uint64_t request) {
+    (void)host; (void)mods; (void)request; return 0uLL;
+}
+uint64_t blood_ui_set_key_capture(uint64_t host, uint64_t enabled) {
+    (void)host; (void)enabled; return 0uLL;
 }
 void blood_ui_wait(uint64_t wait_ms) { (void)wait_ms; }
 uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {

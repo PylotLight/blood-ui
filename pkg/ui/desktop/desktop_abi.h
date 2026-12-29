@@ -107,6 +107,15 @@ int32_t blood_ui_desktop_open_url(const uint8_t *url, uint64_t url_len);
  */
 int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len);
 
+/* Opens an existing absolute file path in the user's editor without executing it. `line` and `col`
+ * are 1-based; `0` means absent. `path` must be non-empty valid UTF-8 with no embedded NUL (at most
+ * `BLOOD_DESKTOP_MAX_INPUT_BYTES`). macOS requires a leading `/` and returns
+ * `BLOOD_DESKTOP_ERR_NO_APP` when `NSApp` is nil (before queueing off-main-thread work).
+ * Off-main-thread calls on macOS validate/copy synchronously and return immediately upon
+ * queueing on the main queue.
+ */
+int32_t blood_ui_desktop_open_file(const uint8_t *path, uint64_t path_len, uint64_t line, uint64_t col);
+
 /* Posts a local user notification. Requires a bundled macOS `.app` with a bundle identifier.
  * When `has_identifier != 0`, `identifier` must be non-empty valid UTF-8 with no embedded NUL
  * (at most `BLOOD_DESKTOP_MAX_INPUT_BYTES`) and is used as the request identifier returned by

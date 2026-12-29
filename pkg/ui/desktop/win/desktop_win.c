@@ -810,6 +810,14 @@ static IShellItem *desktop_shell_item_for_dir(const wchar_t *wdir) {
 
 // ---- File dialogs ----
 
+int32_t blood_ui_desktop_open_file(const uint8_t *path, uint64_t path_len, uint64_t line, uint64_t col) {
+    (void)path;
+    (void)path_len;
+    (void)line;
+    (void)col;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}
+
 int32_t blood_ui_desktop_open_files(
     const uint8_t *title, uint64_t title_len,
     const uint8_t *prompt, uint64_t prompt_len,
