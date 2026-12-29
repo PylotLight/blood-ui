@@ -1,0 +1,34 @@
+/// Dropfish's fork of the Blood v0.0.25 package closure used by the app.
+/// Lists the exact closure so workspace-sibling dependencies resolve inside this
+/// repository without pulling in unrelated Blood packages.
+Workspace {
+    members: [
+        "pkg/abi",
+        "pkg/ansi",
+        "pkg/color",
+        "pkg/gpu",
+        "pkg/html",
+        "pkg/http",
+        "pkg/image",
+        "pkg/log",
+        "pkg/motion",
+        "pkg/pty",
+        "pkg/regex",
+        "pkg/schedule",
+        "pkg/semver",
+        "pkg/terminal",
+        "pkg/tls",
+        "pkg/tls/io",
+        "pkg/toml",
+        "pkg/ui",
+        "pkg/ui/authority",
+        "pkg/ui/desktop",
+        "pkg/ui/doc",
+        "pkg/ui/handoff",
+        "pkg/ui/render_plan",
+        "pkg/ui/terminal",
+        "pkg/ui/tokens",
+        "pkg/verify",
+        "pkg/vt",
+    ]
+}
