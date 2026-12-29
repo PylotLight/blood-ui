@@ -23,9 +23,11 @@
 #endif
 #import <Cocoa/Cocoa.h>
 #import <Carbon/Carbon.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CATransaction.h>
+#import <ServiceManagement/ServiceManagement.h>
 #include <crt_externs.h>
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
@@ -108,6 +110,7 @@ typedef struct MacShell {
     bool               entering_fullscreen;
     int32_t            launch_prev_pid;
     bool               changing_policy;
+    bool               key_capture;
     bool               screen_share_private;
     bool               dock_icon_visible;
     bool               has_origin;
@@ -153,6 +156,8 @@ typedef struct MacShell {
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
+    bool               link_app_active;
+    bool               link_anim_active;
     bool               in_live_resize;
     bool               in_set_frame_size;
     atomic_bool        sync_next_present;
@@ -193,6 +198,29 @@ typedef struct MacShell {
     _Atomic uint32_t   hotkey_sig;
     HotkeySlot        *hotkeys;
     size_t             hotkeys_cap;
+    // Modifier-only double-tap hotkey (CGEventTap listen-only; requires Input Monitoring).
+    CFMachPortRef      modifier_tap;
+    CFRunLoopSourceRef modifier_tap_source;
+    uint32_t           modifier_tap_id;
+    uint32_t           modifier_tap_mods;
+    uint64_t           modifier_tap_gap_ns;
+    bool               modifier_opt_down;
+    bool               modifier_tap_clean;
+    uint64_t           modifier_last_up_ns;
+    // Floating-panel show/hide slide+fade animation (native frame/alpha; no PTY resize).
+    bool               panel_anim_enabled;
+    double             panel_anim_duration_s;
+    bool               panel_anim_active;
+    bool               panel_anim_showing;
+    bool               panel_anim_first_tick;
+    double             panel_anim_start_s;
+    double             panel_anim_from_y;
+    double             panel_anim_to_y;
+    double             panel_anim_from_alpha;
+    double             panel_anim_to_alpha;
+    NSRect             panel_anim_final_frame;
+    int32_t            panel_anim_hide_pid;
+    bool               panel_anim_hide_app;
 
     _Atomic uint32_t   cursor_kind;
     UiMacA11y         *a11y;
@@ -221,8 +249,14 @@ typedef struct MacShell {
     uint32_t           last_images;
 } MacShell;
 
+static void panel_anim_stop_link(MacShell *s);
+static void panel_anim_tick(MacShell *s, double now_s);
+static void destroy_modifier_tap_shell(MacShell *s);
+
 static UiHostTable     g_shells = UI_HOST_TABLE_INIT;
 static UiAppDelegate  *g_app_delegate = nil;
+static NSStatusItem   *g_status_item = nil;
+static NSMenuItem     *g_update_menu_item = nil;
 static NSMenu         *g_edit_menu = nil;
 static NSMenuItem     *g_close_menu_item = nil;
 static bool            g_close_menu_tabbed = false;
@@ -233,6 +267,7 @@ static void sync_close_menu_for_key_window(NSWindow *ignoring);
 static bool            g_app_inited = false;
 static int32_t         g_launch_prev_pid = 0;
 static UiShellWake     g_wake_pending = UI_SHELL_WAKE_INIT;
+static _Atomic int     g_test_reduce_motion = -1;
 
 _Static_assert((UI_COMMIT_COMPOSED & UI_MOD_REPEAT) == 0u, "UI_COMMIT_COMPOSED/UI_MOD_REPEAT overlap");
 _Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
@@ -930,24 +965,38 @@ static void on_shader_ready(void *ctx) {
     if (!s->headless) post_wakeup_event();
 }
 
-static void set_display_link_active(MacShell *s, bool active) {
+static void update_display_link_paused(MacShell *s) {
     if (!s || s->headless || !s->display_link) return;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)s->display_link;
-        if (active && !s->link_running) {
+        bool want = s->link_app_active || s->link_anim_active;
+        if (want && !s->link_running) {
             s->link_running = true;
             dl.paused = NO;
-        } else if (!active && s->link_running) {
+        } else if (!want && s->link_running) {
             s->link_running = false;
             dl.paused = YES;
         }
     }
 }
 
+static void set_display_link_active(MacShell *s, bool active) {
+    if (!s) return;
+    s->link_app_active = active;
+    update_display_link_paused(s);
+}
+
+static void set_display_link_anim_active(MacShell *s, bool active) {
+    if (!s) return;
+    s->link_anim_active = active;
+    update_display_link_paused(s);
+}
+
 // A borderless panel takes key when allowsKey is YES (default), or stays non-key when NO
 // (UI_WINDOW_NO_KEY / OverlayHud); it never becomes the app's main window.
 @interface UiPanel : NSPanel
 @property (nonatomic, assign) BOOL allowsKey;
+@property (nonatomic, assign) BOOL freeFrame;
 @end
 
 @implementation UiPanel
@@ -961,6 +1010,10 @@ static void set_display_link_active(MacShell *s, bool active) {
 }
 - (BOOL)canBecomeKeyWindow { return self.allowsKey; }
 - (BOOL)canBecomeMainWindow { return NO; }
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    if (self.freeFrame) return frameRect;
+    return [super constrainFrameRect:frameRect toScreen:screen];
+}
 @end
 
 static ptrdiff_t hotkey_slot(const MacShell *s, uint32_t id) {
@@ -982,6 +1035,104 @@ static OSStatus on_hotkey(EventHandlerCallRef next, EventRef ev, void *user_data
     inbox_push(s, (HostEvent){ .kind = UI_EV_HOTKEY, .a = (int32_t)hk.id, .t_ns = shell_now_ns(s) });
     post_wakeup_event();
     return noErr;
+}
+
+static void destroy_modifier_tap_shell(MacShell *s) {
+    if (!s) return;
+    if (s->modifier_tap_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), s->modifier_tap_source, kCFRunLoopCommonModes);
+        CFRelease(s->modifier_tap_source);
+        s->modifier_tap_source = NULL;
+    }
+    if (s->modifier_tap) {
+        CGEventTapEnable(s->modifier_tap, false);
+        CFRelease(s->modifier_tap);
+        s->modifier_tap = NULL;
+    }
+    s->modifier_tap_id = 0u;
+    s->modifier_tap_mods = 0u;
+    s->modifier_tap_gap_ns = 0u;
+    s->modifier_opt_down = false;
+    s->modifier_tap_clean = false;
+    s->modifier_last_up_ns = 0u;
+}
+
+// Listen-only event tap for double-tap Option. Requires Input Monitoring permission
+// (CGPreflightListenEventAccess); never suppresses or rewrites the user's events.
+static CGEventRef on_modifier_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *user_data) {
+    (void)proxy;
+    MacShell *s = (MacShell *)user_data;
+    if (!s || !event) return event;
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (s->modifier_tap) CGEventTapEnable(s->modifier_tap, true);
+        return event;
+    }
+    if (type == kCGEventKeyDown) {
+        s->modifier_tap_clean = false;
+        s->modifier_last_up_ns = 0u;
+        return event;
+    }
+    if (type != kCGEventFlagsChanged) return event;
+    CGEventFlags flags = CGEventGetFlags(event);
+    bool opt = (flags & kCGEventFlagMaskAlternate) != 0;
+    bool other = (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskShift)) != 0;
+    if (opt && !s->modifier_opt_down) {
+        s->modifier_opt_down = true;
+        if (other) {
+            s->modifier_tap_clean = false;
+            s->modifier_last_up_ns = 0u;
+        } else {
+            uint64_t now = shell_now_ns(s);
+            if (s->modifier_tap_clean && s->modifier_last_up_ns != 0u
+                && now >= s->modifier_last_up_ns && now - s->modifier_last_up_ns <= s->modifier_tap_gap_ns) {
+                inbox_push(s, (HostEvent){ .kind = UI_EV_HOTKEY, .a = (int32_t)s->modifier_tap_id, .t_ns = now });
+                post_wakeup_event();
+                s->modifier_last_up_ns = 0u;
+                s->modifier_tap_clean = false;
+            } else {
+                s->modifier_tap_clean = true;
+            }
+        }
+    } else if (!opt && s->modifier_opt_down) {
+        s->modifier_opt_down = false;
+        s->modifier_last_up_ns = s->modifier_tap_clean ? shell_now_ns(s) : 0u;
+    }
+    if (other) {
+        s->modifier_tap_clean = false;
+        s->modifier_last_up_ns = 0u;
+    }
+    return event;
+}
+
+static bool register_modifier_tap_shell(MacShell *s, uint32_t id, uint32_t mods) {
+    if (!s || mods != UI_MOD_OPT) return false;
+    destroy_modifier_tap_shell(s);
+    if (s->headless) {
+        s->modifier_tap_id = id;
+        s->modifier_tap_mods = mods;
+        s->modifier_tap_gap_ns = 350000000uLL;
+        return true;
+    }
+    if (!CGPreflightListenEventAccess()) return false;
+    CGEventMask mask = CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventKeyDown);
+    CFMachPortRef tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly, mask, on_modifier_tap, s);
+    if (!tap) return false;
+    CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+    if (!source) {
+        CFRelease(tap);
+        return false;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopCommonModes);
+    CGEventTapEnable(tap, true);
+    s->modifier_tap = tap;
+    s->modifier_tap_source = source;
+    s->modifier_tap_id = id;
+    s->modifier_tap_mods = mods;
+    s->modifier_tap_gap_ns = 350000000uLL;
+    s->modifier_opt_down = false;
+    s->modifier_tap_clean = false;
+    s->modifier_last_up_ns = 0u;
+    return true;
 }
 
 static uint32_t first_scalar(NSString *str);
@@ -1961,9 +2112,52 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
     return prio == 5u;
 }
 
+typedef struct {
+    uint64_t handle;
+    uint8_t  prio;
+} PickMenuShellCtx;
+
+static bool visit_pick_menu_shell(void *ptr, void *ctx_ptr) {
+    MacShell *cand = (MacShell *)ptr;
+    PickMenuShellCtx *ctx = (PickMenuShellCtx *)ctx_ptr;
+    if (cand->headless || cand->handle == 0uLL) return false;
+    pthread_mutex_lock(&cand->mu);
+    bool closing = ui_shell_core_is_closing(&cand->core);
+    bool visible = ui_shell_core_is_visible(&cand->core);
+    pthread_mutex_unlock(&cand->mu);
+    if (closing) return false;
+    uint8_t prio = 1u;
+    if (cand->window && cand->window == NSApp.keyWindow) prio = 5u;
+    else if (cand->is_panel && visible) prio = 4u;
+    else if (visible) prio = 3u;
+    else if (cand->is_panel) prio = 2u;
+    if (prio > ctx->prio) {
+        ctx->handle = cand->handle;
+        ctx->prio = prio;
+    }
+    return prio == 5u;
+}
+
+static void push_menu_action(int32_t action) {
+    PickMenuShellCtx ctx = { .handle = 0uLL, .prio = 0u };
+    (void)ui_host_table_for_each(&g_shells, visit_pick_menu_shell, &ctx);
+    if (ctx.handle == 0uLL) return;
+    bool woke = false;
+    {
+        BORROW_SHELL(s, ctx.handle);
+        if (s && !s->headless) {
+            woke = inbox_push(s, (HostEvent){ .kind = UI_INBOX_EV_MENU, .a = action, .t_ns = shell_now_ns(s) });
+        }
+    }
+    if (woke) post_wakeup_event();
+}
+
 // Process-wide application delegate initialized once across all open shells.
 @interface UiAppDelegate : NSObject <NSApplicationDelegate>
 - (void)cmdQuit:(id)sender;
+- (void)statusSettings:(id)sender;
+- (void)statusToggleQuick:(id)sender;
+- (void)statusUpdate:(id)sender;
 - (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
               withReplyEvent:(NSAppleEventDescriptor *)replyEvent;
 @end
@@ -1980,6 +2174,18 @@ static bool visit_pick_reopen_shell(void *ptr, void *ctx_ptr) {
 - (void)cmdQuit:(id)sender {
     (void)sender;
     (void)fan_out_quit_app();
+}
+- (void)statusSettings:(id)sender {
+    (void)sender;
+    push_menu_action(UI_MENU_ACTION_SETTINGS);
+}
+- (void)statusToggleQuick:(id)sender {
+    (void)sender;
+    push_menu_action(UI_MENU_ACTION_TOGGLE_QUICK);
+}
+- (void)statusUpdate:(id)sender {
+    (void)sender;
+    push_menu_action(UI_MENU_ACTION_UPDATE);
 }
 - (void)handleQuitAppleEvent:(NSAppleEventDescriptor *)event
               withReplyEvent:(NSAppleEventDescriptor *)replyEvent {
@@ -2246,6 +2452,10 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         if (s && queued && !s->headless && !tl_live_poll.in_appkit_send) post_wakeup_event();
         return;
     }
+    if (s->panel_anim_active) {
+        double anim_now = target_s > 0.0 ? target_s : CACurrentMediaTime();
+        panel_anim_tick(s, anim_now);
+    }
     post_wakeup_event();
 }
 @end
@@ -2254,6 +2464,8 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // only when it is assigned, and free(s) assigns nothing, so each one goes to nil here first.
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
+    panel_anim_stop_link(s);
+    destroy_modifier_tap_shell(s);
     if (s->display_link) {
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
@@ -2417,11 +2629,42 @@ static void ensure_app_initialized(NSString *title) {
     if (g_app_inited) return;
     [NSApplication sharedApplication];
     NSWindow.allowsAutomaticWindowTabbing = NO;
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+    bool agent = false;
+    id lsu = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"LSUIElement"];
+    if ([lsu isKindOfClass:[NSNumber class]]) agent = [(NSNumber *)lsu boolValue];
+    else if ([lsu isKindOfClass:[NSString class]]) agent = [(NSString *)lsu boolValue];
+    [NSApp setActivationPolicy:agent ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
     g_app_delegate = [[UiAppDelegate alloc] init];
     [NSApp setDelegate:g_app_delegate];
     build_native_menus(g_app_delegate, title);
     [NSApp finishLaunching];
+    g_status_item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+    if (g_status_item) {
+        NSImage *icon = [NSImage imageWithSystemSymbolName:@"terminal.fill" accessibilityDescription:@"Dropfish"];
+        if (!icon) icon = [NSImage imageNamed:@"NSApplicationIcon"];
+        icon.template = YES;
+        g_status_item.button.image = icon;
+        g_status_item.button.toolTip = @"Dropfish";
+        g_status_item.button.accessibilityLabel = @"Dropfish";
+        NSMenu *status_menu = [[NSMenu alloc] initWithTitle:@"Dropfish"];
+        NSMenuItem *update_item = [[NSMenuItem alloc] initWithTitle:@"Update available" action:@selector(statusUpdate:) keyEquivalent:@""];
+        update_item.target = g_app_delegate;
+        update_item.hidden = YES;
+        [status_menu addItem:update_item];
+        g_update_menu_item = update_item;
+        [status_menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *settings_item = [[NSMenuItem alloc] initWithTitle:@"Settings…" action:@selector(statusSettings:) keyEquivalent:@""];
+        settings_item.target = g_app_delegate;
+        [status_menu addItem:settings_item];
+        NSMenuItem *toggle_item = [[NSMenuItem alloc] initWithTitle:@"Show/Hide Quick Terminal" action:@selector(statusToggleQuick:) keyEquivalent:@""];
+        toggle_item.target = g_app_delegate;
+        [status_menu addItem:toggle_item];
+        [status_menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *quit_item = [[NSMenuItem alloc] initWithTitle:@"Quit Dropfish" action:@selector(cmdQuit:) keyEquivalent:@""];
+        quit_item.target = g_app_delegate;
+        [status_menu addItem:quit_item];
+        g_status_item.menu = status_menu;
+    }
     // Install after finishLaunching so AppKit does not replace it with its default quit handler.
     [[NSAppleEventManager sharedAppleEventManager]
         setEventHandler:g_app_delegate
@@ -2715,6 +2958,247 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     return handle;
 }
 
+static bool panel_anim_reduce_motion(void) {
+    int v = atomic_load_explicit(&g_test_reduce_motion, memory_order_relaxed);
+    if (v >= 0) return v != 0;
+    return [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceMotion;
+}
+
+void ui_shell_test_set_reduce_motion(int v) {
+    atomic_store_explicit(&g_test_reduce_motion, v, memory_order_relaxed);
+}
+
+static bool panel_anim_should_animate(const MacShell *s) {
+    if (!s || s->headless || !s->window || !s->is_panel || !s->panel_anim_enabled || s->panel_anim_duration_s <= 0.0) return false;
+    return !panel_anim_reduce_motion();
+}
+
+static void panel_anim_stop_link(MacShell *s) {
+    if (!s) return;
+    set_display_link_anim_active(s, false);
+}
+
+static double panel_anim_cubic_bezier(double x1, double y1, double x2, double y2, double x) {
+    if (x <= 0.0) return 0.0;
+    if (x >= 1.0) return 1.0;
+    double lo = 0.0;
+    double hi = 1.0;
+    for (int i = 0; i < 20; i++) {
+        double mid = (lo + hi) * 0.5;
+        double bx = 3.0 * (1.0 - mid) * (1.0 - mid) * mid * x1
+                  + 3.0 * (1.0 - mid) * mid * mid * x2
+                  + mid * mid * mid;
+        if (bx < x) lo = mid; else hi = mid;
+    }
+    double u = (lo + hi) * 0.5;
+    return 3.0 * (1.0 - u) * (1.0 - u) * u * y1
+         + 3.0 * (1.0 - u) * u * u * y2
+         + u * u * u;
+}
+
+static void panel_show_order_front(MacShell *s) {
+    if (!s || !s->window) return;
+    if (s->no_key) {
+        [s->window orderFrontRegardless];
+    } else if (s->is_panel && !s->activating) {
+        [s->window orderFrontRegardless];
+        [s->window makeKeyWindow];
+    } else {
+        [s->window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    if (!s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
+}
+
+static void panel_anim_finish_hide(MacShell *s) {
+    if (!s || !s->window) return;
+    panel_anim_stop_link(s);
+    s->panel_anim_active = false;
+    s->panel_anim_showing = false;
+    [s->window orderOut:nil];
+    if ([s->window isKindOfClass:[UiPanel class]]) ((UiPanel *)s->window).freeFrame = NO;
+    NSRect final = s->panel_anim_final_frame;
+    if (final.size.width > 0.0 && final.size.height > 0.0) {
+        [s->window setFrame:final display:NO];
+    }
+    s->window.alphaValue = 1.0;
+    shell_clear_pointer_latch(s);
+    set_display_link_active(s, false);
+    int32_t target_pid = s->panel_anim_hide_pid;
+    bool hide_app = s->panel_anim_hide_app;
+    s->panel_anim_hide_pid = 0;
+    s->panel_anim_hide_app = false;
+    NSRunningApplication *target = target_pid > 0
+        ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
+        : nil;
+    if (target && !target.terminated && !target.isActive) {
+        if (NSApp.isActive) {
+            if (@available(macOS 14.0, *)) {
+                if ([NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) {
+                    [NSApp yieldActivationToApplication:target];
+                }
+            }
+        }
+        (void)[target activateWithOptions:0];
+    } else if (hide_app && s->is_panel && NSApp.isActive) {
+        [NSApp hide:nil];
+    }
+}
+
+static void panel_anim_tick(MacShell *s, double now_s) {
+    if (!s || !s->window || !s->panel_anim_active) {
+        panel_anim_stop_link(s);
+        return;
+    }
+    if (s->panel_anim_first_tick) {
+        s->panel_anim_first_tick = false;
+        s->panel_anim_start_s = now_s;
+    }
+    double dur = s->panel_anim_duration_s > 0.0 ? s->panel_anim_duration_s : 0.15;
+    double t = (now_s - s->panel_anim_start_s) / dur;
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    double e = s->panel_anim_showing
+        ? panel_anim_cubic_bezier(0.16, 1.0, 0.3, 1.0, t)
+        : panel_anim_cubic_bezier(0.4, 0.0, 1.0, 1.0, t);
+    double ea = s->panel_anim_showing
+        ? (1.0 - pow(1.0 - t, 3.0))
+        : (t * t);
+    double y = s->panel_anim_from_y + (s->panel_anim_to_y - s->panel_anim_from_y) * e;
+    double alpha = s->panel_anim_from_alpha + (s->panel_anim_to_alpha - s->panel_anim_from_alpha) * ea;
+    NSRect f = s->window.frame;
+    [s->window setFrameOrigin:NSMakePoint(f.origin.x, (CGFloat)y)];
+    s->window.alphaValue = (CGFloat)alpha;
+    if (t >= 1.0) {
+        if (s->panel_anim_showing) {
+            NSRect final = s->panel_anim_final_frame;
+            [s->window setFrameOrigin:NSMakePoint(final.origin.x, final.origin.y)];
+            s->window.alphaValue = 1.0;
+            if ([s->window isKindOfClass:[UiPanel class]]) ((UiPanel *)s->window).freeFrame = NO;
+            s->panel_anim_active = false;
+            panel_anim_stop_link(s);
+        } else {
+            panel_anim_finish_hide(s);
+        }
+    }
+}
+
+static void panel_anim_start_link(MacShell *s) {
+    if (!s) return;
+    set_display_link_anim_active(s, true);
+}
+
+static void panel_anim_start_show(MacShell *s) {
+    if (!s || !s->window) return;
+    if (s->panel_anim_active && s->panel_anim_showing) {
+        panel_show_order_front(s);
+        return;
+    }
+    if ([s->window isKindOfClass:[UiPanel class]]) ((UiPanel *)s->window).freeFrame = YES;
+    if (s->panel_anim_active && !s->panel_anim_showing) {
+        s->panel_anim_showing = true;
+        s->panel_anim_hide_pid = 0;
+        s->panel_anim_hide_app = false;
+        s->panel_anim_from_y = s->window.frame.origin.y;
+        s->panel_anim_from_alpha = s->window.alphaValue;
+        s->panel_anim_to_y = s->panel_anim_final_frame.origin.y;
+        s->panel_anim_to_alpha = 1.0;
+        s->panel_anim_start_s = CACurrentMediaTime();
+        s->panel_anim_first_tick = true;
+        panel_show_order_front(s);
+        panel_anim_start_link(s);
+        return;
+    }
+    NSRect final = s->window.frame;
+    s->panel_anim_final_frame = final;
+    double hidden_y = final.origin.y + final.size.height;
+    s->window.alphaValue = 0.0;
+    panel_show_order_front(s);
+    [s->window setFrameOrigin:NSMakePoint(final.origin.x, (CGFloat)hidden_y)];
+    s->panel_anim_active = true;
+    s->panel_anim_showing = true;
+    s->panel_anim_hide_pid = 0;
+    s->panel_anim_hide_app = false;
+    s->panel_anim_from_y = hidden_y;
+    s->panel_anim_to_y = final.origin.y;
+    s->panel_anim_from_alpha = 0.0;
+    s->panel_anim_to_alpha = 1.0;
+    s->panel_anim_start_s = CACurrentMediaTime();
+    s->panel_anim_first_tick = true;
+    panel_anim_start_link(s);
+}
+
+static void panel_anim_start_hide(MacShell *s, int32_t target_pid, bool hide_app) {
+    if (!s || !s->window) return;
+    if ([s->window isKindOfClass:[UiPanel class]]) ((UiPanel *)s->window).freeFrame = YES;
+    if (s->panel_anim_active && !s->panel_anim_showing) {
+        s->panel_anim_hide_pid = target_pid;
+        s->panel_anim_hide_app = hide_app;
+        return;
+    }
+    if (s->panel_anim_active && s->panel_anim_showing) {
+        s->panel_anim_showing = false;
+        s->panel_anim_hide_pid = target_pid;
+        s->panel_anim_hide_app = hide_app;
+        s->panel_anim_from_y = s->window.frame.origin.y;
+        s->panel_anim_from_alpha = s->window.alphaValue;
+        s->panel_anim_to_y = s->panel_anim_final_frame.origin.y + s->panel_anim_final_frame.size.height;
+        s->panel_anim_to_alpha = 0.0;
+        s->panel_anim_start_s = CACurrentMediaTime();
+        s->panel_anim_first_tick = true;
+        panel_anim_start_link(s);
+        return;
+    }
+    NSRect cur = s->window.frame;
+    s->panel_anim_final_frame = cur;
+    s->panel_anim_active = true;
+    s->panel_anim_showing = false;
+    s->panel_anim_hide_pid = target_pid;
+    s->panel_anim_hide_app = hide_app;
+    s->panel_anim_from_y = cur.origin.y;
+    s->panel_anim_to_y = cur.origin.y + cur.size.height;
+    s->panel_anim_from_alpha = s->window.alphaValue;
+    s->panel_anim_to_alpha = 0.0;
+    s->panel_anim_start_s = CACurrentMediaTime();
+    s->panel_anim_first_tick = true;
+    panel_anim_start_link(s);
+}
+
+static void panel_anim_cancel(MacShell *s, bool snap_visible) {
+    if (!s) return;
+    bool was_hiding = s->panel_anim_active && !s->panel_anim_showing;
+    if (was_hiding) {
+        panel_anim_finish_hide(s);
+        return;
+    }
+    panel_anim_stop_link(s);
+    s->panel_anim_active = false;
+    s->panel_anim_showing = false;
+    s->panel_anim_hide_pid = 0;
+    s->panel_anim_hide_app = false;
+    if (!s->window) return;
+    if ([s->window isKindOfClass:[UiPanel class]]) ((UiPanel *)s->window).freeFrame = NO;
+    if (snap_visible) {
+        NSRect final = s->panel_anim_final_frame;
+        if (final.size.width > 0.0 && final.size.height > 0.0) {
+            [s->window setFrame:final display:NO];
+        }
+        s->window.alphaValue = 1.0;
+    }
+}
+
+uint64_t blood_ui_set_panel_animation(uint64_t host, uint64_t duration_ms) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    if (duration_ms > 1000uLL) duration_ms = 1000uLL;
+    s->panel_anim_enabled = duration_ms > 0uLL;
+    s->panel_anim_duration_s = (double)duration_ms / 1000.0;
+    if (duration_ms == 0uLL && s->panel_anim_active) {
+        panel_anim_cancel(s, true);
+    }
+    return 1uLL;
+}
+
 uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
     BORROW_SHELL(s, host);
     if (!s) return 0;
@@ -2733,17 +3217,20 @@ uint64_t blood_ui_set_visible(uint64_t host, uint64_t visible) {
         if (!visible) {
             shell_clear_pointer_latch(s);
             set_display_link_active(s, false);
-            [s->window orderOut:nil];
-        } else if (s->no_key) {
-            [s->window orderFrontRegardless];
-        } else if (s->is_panel && !s->activating) {
-            [s->window orderFrontRegardless];
-            [s->window makeKeyWindow];
+            if (s->window.isVisible && panel_anim_should_animate(s)) {
+                panel_anim_start_hide(s, 0, false);
+            } else {
+                panel_anim_cancel(s, true);
+                [s->window orderOut:nil];
+            }
+        } else if (s->window.isVisible && !s->panel_anim_active) {
+            panel_show_order_front(s);
+        } else if (panel_anim_should_animate(s)) {
+            panel_anim_start_show(s);
         } else {
-            [s->window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            panel_anim_cancel(s, true);
+            panel_show_order_front(s);
         }
-        if (visible && !s->no_key && s->metal_view) [s->window makeFirstResponder:s->metal_view];
     }
     return 1;
 }
@@ -3066,7 +3553,7 @@ static bool hosted_sibling_for_view(const MacShell *s, NSView *v) {
 }
 
 static bool shell_key_goes_to_sibling(MacShell *s, bool has_sibling, bool overlay_active) {
-    if (!has_sibling || !s || !s->window || ![s->window.firstResponder isKindOfClass:[NSView class]]) return false;
+    if (!has_sibling || !s || !s->window || s->key_capture || ![s->window.firstResponder isKindOfClass:[NSView class]]) return false;
     NSView *fr_sib = hosted_sibling_root(s, (NSView *)s->window.firstResponder);
     return fr_sib != nil && !shell_overlay_blocks_view(s, overlay_active, fr_sib);
 }
@@ -3379,7 +3866,8 @@ static uint64_t blood_ui_poll_impl(
                         // and nowhere else; Edit chords stay with Blood fields when no hosted sibling owns focus.
                         // Release borrow before menu dispatch and re-borrow afterward in case the window closed.
                         bool by_menu = false;
-                        if ((mods & 1u) != 0) {
+                        bool key_capture = dst->key_capture;
+                        if ((mods & 1u) != 0 && !key_capture) {
                             bool pass_close = dst->tabbed;
                             bool is_key = (e.window == [NSApp keyWindow]);
                             end_shell_borrow(dst);
@@ -3391,7 +3879,7 @@ static uint64_t blood_ui_poll_impl(
                             if (!by_menu) dst = borrow_shell(dst_handle);
                         }
                         bool by_ime = false;
-                        if (dst && !by_menu && (mods & (1u | 8u)) == 0 && dst->metal_view) {
+                        if (dst && !by_menu && !key_capture && (mods & (1u | 8u)) == 0 && dst->metal_view) {
                             pthread_mutex_lock(&dst->mu);
                             bool ime_on = dst->ime_cursor.active != 0u && (named == 0 || dst->ime_preedit_len > 0u);
                             // Default to true so candidate-panel navigation keys consumed silently by
@@ -3774,6 +4262,10 @@ uint64_t blood_ui_toggle_fullscreen(uint64_t host) {
 }
 
 static uint64_t unregister_hotkey_shell(MacShell *s, uint32_t id) {
+    if (s->modifier_tap_mods != 0u && s->modifier_tap_id == id) {
+        destroy_modifier_tap_shell(s);
+        return 1;
+    }
     ptrdiff_t i = hotkey_slot(s, id);
     if (i < 0) return 0;
     if (s->hotkeys[i].ref) UnregisterEventHotKey(s->hotkeys[i].ref);
@@ -3782,6 +4274,7 @@ static uint64_t unregister_hotkey_shell(MacShell *s, uint32_t id) {
 }
 
 static void clear_hotkeys_shell(MacShell *s) {
+    destroy_modifier_tap_shell(s);
     for (size_t i = 0; i < s->hotkeys_cap; i++) {
         if (s->hotkeys[i].used) (void)unregister_hotkey_shell(s, s->hotkeys[i].id);
     }
@@ -3826,6 +4319,10 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     BORROW_SHELL(s, host);
     if (!s || id > UINT32_MAX || key_code > UINT32_MAX) return 0;
     (void)unregister_hotkey_shell(s, (uint32_t)id);
+    if (key_code == 0uLL) {
+        if (mods != UI_MOD_OPT) return 0;
+        return register_modifier_tap_shell(s, (uint32_t)id, (uint32_t)mods) ? 1uLL : 0uLL;
+    }
     ptrdiff_t free_i = reserve_hotkey_slot(s);
     if (free_i < 0) return 0;
     EventHotKeyRef ref = NULL;
@@ -3845,6 +4342,22 @@ uint64_t blood_ui_register_hotkey(uint64_t host, uint64_t id, uint64_t key_code,
     }
     s->hotkeys[free_i] = (HotkeySlot){ .used = true, .id = (uint32_t)id, .ref = ref };
     return 1;
+}
+
+uint64_t blood_ui_hotkey_permission(uint64_t host, uint64_t mods, uint64_t request) {
+    BORROW_SHELL(s, host);
+    if (!s || mods != UI_MOD_OPT) return 0uLL;
+    if (s->headless) return 0uLL;
+    bool granted = CGPreflightListenEventAccess();
+    if (!granted && request != 0uLL) granted = CGRequestListenEventAccess();
+    return granted ? 1uLL : 2uLL;
+}
+
+uint64_t blood_ui_set_key_capture(uint64_t host, uint64_t enabled) {
+    BORROW_SHELL(s, host);
+    if (!s) return 0uLL;
+    s->key_capture = enabled != 0uLL;
+    return 1uLL;
 }
 
 uint64_t blood_ui_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight) {
@@ -4172,12 +4685,23 @@ uint64_t blood_ui_set_panel_origin(uint64_t host, float x, float y) {
         NSRect cur = s->window.frame;
         NSRect want = NSMakeRect((CGFloat)x, (CGFloat)y, cur.size.width, cur.size.height);
         if (mac_frame_on_any_screen(want)) {
-            [s->window setFrameOrigin:NSMakePoint((CGFloat)x, (CGFloat)y)];
-            NSPoint actual = s->window.frame.origin;
-            s->has_origin = true;
-            s->win_x = (float)actual.x;
-            s->win_y = (float)actual.y;
-            moved = true;
+            if (s->panel_anim_active) {
+                s->panel_anim_final_frame.origin = want.origin;
+                s->panel_anim_to_y = s->panel_anim_showing
+                    ? (double)want.origin.y
+                    : (double)(want.origin.y + want.size.height);
+                s->has_origin = true;
+                s->win_x = x;
+                s->win_y = y;
+                moved = true;
+            } else {
+                [s->window setFrameOrigin:NSMakePoint((CGFloat)x, (CGFloat)y)];
+                NSPoint actual = s->window.frame.origin;
+                s->has_origin = true;
+                s->win_x = (float)actual.x;
+                s->win_y = (float)actual.y;
+                moved = true;
+            }
         }
     }
     return moved ? 1u : 0u;
@@ -4507,6 +5031,7 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (h_pt > 16384u) h_pt = 16384u;
     float ui_sc = s->ui_scale > 0.0f ? s->ui_scale : 1.0f;
     if (s->w_pt != w_pt || s->h_pt != h_pt) {
+        if (s->panel_anim_active) panel_anim_cancel(s, true);
         s->w_pt = w_pt;
         s->h_pt = h_pt;
         shell_record_ev_size(s, (int32_t)lroundf((float)s->w_pt * 16.0f), (int32_t)lroundf((float)s->h_pt * 16.0f));
@@ -4564,6 +5089,14 @@ uint64_t blood_ui_shader_reload_status(uint64_t host, uint8_t *msg_out, uint64_t
 int32_t blood_ui_launch_prev_pid(uint64_t host) {
     BORROW_SHELL(s, host);
     if (!s || s->headless) return 0;
+    @autoreleasepool {
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        pid_t self_pid = getpid();
+        if (front && front.processIdentifier > 0 && front.processIdentifier != self_pid &&
+            ![front.bundleIdentifier isEqualToString:@"com.apple.loginwindow"]) {
+            return (int32_t)front.processIdentifier;
+        }
+    }
     return s->launch_prev_pid;
 }
 
@@ -4575,6 +5108,11 @@ uint64_t blood_ui_hide_to_app(uint64_t host, int32_t target_pid) {
     @autoreleasepool {
         shell_clear_pointer_latch(s);
         set_display_link_active(s, false);
+        if (s->window.isVisible && panel_anim_should_animate(s)) {
+            panel_anim_start_hide(s, target_pid, true);
+            return 1u;
+        }
+        panel_anim_cancel(s, true);
         [s->window orderOut:nil];
         NSRunningApplication *target = target_pid > 0
             ? [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target_pid]
@@ -6716,3 +7254,84 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
 
 uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
 uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
+
+
+// --- Dropfish login item, bundle version, and menu-bar update hint helpers ---
+
+int32_t blood_mac_login_item_status(void) {
+    if (@available(macOS 13.0, *)) {
+        return (int32_t)SMAppService.mainAppService.status;
+    }
+    return -1;
+}
+
+int32_t blood_mac_login_item_set(int32_t enabled, uint8_t *err_out, uint64_t err_out_len) {
+    if (err_out && err_out_len > 0uLL) err_out[0] = 0u;
+    if (@available(macOS 13.0, *)) {
+        NSError *err = nil;
+        BOOL ok = enabled ? [SMAppService.mainAppService registerAndReturnError:&err]
+                          : [SMAppService.mainAppService unregisterAndReturnError:&err];
+        if (ok) return 0;
+        if (err && err_out && err_out_len > 0uLL) {
+            const char *msg = err.localizedDescription.UTF8String;
+            if (msg) {
+                size_t n = strlen(msg);
+                if (n >= err_out_len) n = (size_t)err_out_len - 1u;
+                memcpy(err_out, msg, n);
+                err_out[n] = 0u;
+            }
+        }
+        return -1;
+    }
+    if (err_out && err_out_len > 0uLL) {
+        const char *msg = "Launch at login requires macOS 13 or later";
+        size_t n = strlen(msg);
+        if (n >= err_out_len) n = (size_t)err_out_len - 1u;
+        memcpy(err_out, msg, n);
+        err_out[n] = 0u;
+    }
+    return -1;
+}
+
+uint64_t blood_mac_app_version(uint8_t *out, uint64_t out_len) {
+    if (!out || out_len == 0uLL) return 0uLL;
+    NSString *v = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![v isKindOfClass:[NSString class]]) v = @"";
+    const char *s = v.UTF8String ?: "";
+    size_t n = strlen(s);
+    if (n >= out_len) n = (size_t)out_len - 1u;
+    memcpy(out, s, n);
+    out[n] = 0u;
+    return (uint64_t)n;
+}
+
+void blood_mac_set_update_hint(const uint8_t *version, uint64_t version_len) {
+    NSString *ver = version_len > 0uLL
+        ? [[NSString alloc] initWithBytes:version length:(NSUInteger)version_len encoding:NSUTF8StringEncoding]
+        : nil;
+    if (!ver) ver = @"";
+    void (^apply)(void) = ^{
+        if (g_update_menu_item) {
+            if (ver.length > 0uLL) {
+                g_update_menu_item.title = [NSString stringWithFormat:@"Update available: v%@", ver];
+                g_update_menu_item.hidden = NO;
+            } else {
+                g_update_menu_item.title = @"Update available";
+                g_update_menu_item.hidden = YES;
+            }
+        }
+        if (g_status_item) {
+            g_status_item.button.toolTip = ver.length > 0uLL
+                ? [NSString stringWithFormat:@"Dropfish — Update available: v%@", ver]
+                : @"Dropfish";
+            g_status_item.button.accessibilityLabel = ver.length > 0uLL
+                ? [NSString stringWithFormat:@"Dropfish — Update available: v%@", ver]
+                : @"Dropfish";
+        }
+    };
+    if ([NSThread isMainThread]) {
+        apply();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), apply);
+    }
+}

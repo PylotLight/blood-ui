@@ -60,6 +60,9 @@ pub extern service DesktopSys {
     fn reveal_file(path: [u8]) -> i32 = "blood_ui_desktop_reveal_file"
 
     @target(os = "macos", os = "linux", os = "windows")
+    fn open_file(path: [u8], line: u64, col: u64) -> i32 = "blood_ui_desktop_open_file"
+
+    @target(os = "macos", os = "linux", os = "windows")
     fn notify(
         title: [u8],
         body: [u8],
@@ -293,6 +296,21 @@ pub layer Host.Live: Host needs { DesktopSys } {
         validate_reveal_path(path)?
         if std.os.target() is .Wasm { fail .Unsupported }
         let rc: i32 = DesktopSys.reveal_file(path)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn open_file(path: str, line: Option<u64>, col: Option<u64>) fails { Error } {
+        validate_open_file(path, line, col)?
+        if std.os.target() is .Wasm { fail .Unsupported }
+        let line_no: u64 = match line {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let col_no: u64 = match col {
+            .Some(n) => n,
+            .None => 0u64,
+        }
+        let rc: i32 = DesktopSys.open_file(path, line_no, col_no)
         if rc != DESKTOP_OK { fail status_to_error(rc) }
     }
 

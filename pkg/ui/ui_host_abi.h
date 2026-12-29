@@ -1,7 +1,7 @@
-// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 59
+// Single C SSOT for Blood's unified cross-platform WindowHost ABI (pkg/ui/host_abi.blood, 62
 // host functions), shared by macOS (pkg/ui/mac/), Linux (pkg/ui/linux/), and Windows (pkg/ui/win/).
 // GPU instance and event structs come from mac/ui_types.h (derived from pkg/ui/gpu_abi.blood).
-// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 59 blood_ui_* prototypes
+// UiDisplayMetrics, UiA11yNode, UiImeCursor, UiLiveEventFn, and all 62 blood_ui_* prototypes
 // come from ui_host_abi_gen.h (derived from pkg/ui/{display,a11y,host_abi}.blood via @derive(abi.C)).
 #pragma once
 #include "mac/ui_types.h"
@@ -67,6 +67,10 @@
 // macOS applicationShouldHandleReopen:hasVisibleWindows:; mods bit 0 and a are 1 when visible
 // windows exist, 0 otherwise. Matches ui.EV_REOPEN in pkg/ui/host/abi.blood.
 #define UI_EV_REOPEN      19u
+// EV_MENU (kind == 9) HostEvent.a values for host menu bar actions.
+#define UI_MENU_ACTION_SETTINGS     1
+#define UI_MENU_ACTION_TOGGLE_QUICK 2
+#define UI_MENU_ACTION_UPDATE       3
 // UI_EV_COMMIT mods bit: set when active marked/preedit text preceded the commit.
 // UI_MOD_REPEAT (16u, disjoint from UI_COMMIT_COMPOSED) is set instead when an uncomposed
 // commit came from OS key auto-repeat; the two flags are never combined.

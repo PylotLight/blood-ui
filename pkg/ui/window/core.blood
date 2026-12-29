@@ -1440,6 +1440,26 @@ pub fn Window.launch_prev_pid(sh: ui.Window) -> i32 needs { ui.WindowHost } {
     }
 }
 
+/// Enables or disables the native floating-panel show/hide slide+fade animation (`duration_ms` 0 disables).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_panel_animation(mut sh: ui.Window, duration_ms: u32) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.set_panel_animation(sh.core.host_handle(), duration_ms.to_u64()) == 1u64
+}
+
+/// Queries (and optionally requests, when `request` is true) the OS permission needed for
+/// modifier-only hotkeys (`ui.HOTKEY_PERMISSION_*`).
+@budget(max_heap_allocs: 0)
+pub fn Window.hotkey_permission(sh: ui.Window, mods: ui.Mods, request: bool) -> u64 needs { ui.WindowHost } {
+    if sh.core.host_handle() == 0u64 { return ui.HOTKEY_PERMISSION_UNSUPPORTED }
+    ui.WindowHost.hotkey_permission(sh.core.host_handle(), ui.engine.mac_mod_bits(mods).to_u64(), ui.engine.shell_flag(request))
+}
+
+/// Routes the next key events directly to Blood instead of the menu bar or IME (shortcut recorder).
+@budget(max_heap_allocs: 0)
+pub fn Window.set_key_capture(mut sh: ui.Window, enabled: bool) -> bool needs { ui.WindowHost } {
+    sh.core.host_handle() != 0u64 && ui.WindowHost.set_key_capture(sh.core.host_handle(), ui.engine.shell_flag(enabled)) == 1u64
+}
+
 /// Queues an async shader recompile from spliced source (`CAP_SHADER_RELOAD`).
 @budget(max_heap_allocs: 0)
 pub fn Window.reload_shaders(mut sh: ui.Window, msl: [u8]) -> bool needs { ui.WindowHost } {

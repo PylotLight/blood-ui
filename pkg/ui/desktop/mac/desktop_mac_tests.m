@@ -1840,10 +1840,152 @@ static void test_reveal_file_and_dismiss_notification(void) {
     CHECK([c.removedDeliveredIds.lastObject isEqualToString:@"d4"], "bg dismiss removed delivered on main");
 }
 
+static void test_open_file_editor_args(void) {
+    blood_ui_desktop_test_reset();
+    const uint8_t nulPath[] = { '/', 't', 0u, 'a' };
+    const uint8_t badUtf8[] = { '/', 0xffu };
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"", 0, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file empty");
+    CHECK(blood_ui_desktop_open_file(NULL, 0, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file NULL 0");
+    CHECK(blood_ui_desktop_open_file(NULL, 4, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file NULL nonzero");
+    CHECK(blood_ui_desktop_open_file(nulPath, sizeof(nulPath), 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file NUL");
+    CHECK(blood_ui_desktop_open_file(badUtf8, sizeof(badUtf8), 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file bad UTF-8");
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"/a", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file over cap");
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"rel/path", 8, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file relative");
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"C:\\foo", 6, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file windows path");
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"\\foo", 4, 0, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "open_file backslash");
+
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)"/tmp", 4, 0, 0) == BLOOD_DESKTOP_ERR_NO_APP, "open_file main NO_APP");
+    __block int32_t bgNoApp = 0;
+    dispatch_semaphore_t semNoApp = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        bgNoApp = blood_ui_desktop_open_file((const uint8_t *)"/tmp", 4, 0, 0);
+        dispatch_semaphore_signal(semNoApp);
+    });
+    CHECK(dispatch_semaphore_wait(semNoApp, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0, "bg open_file NO_APP returned");
+    CHECK(bgNoApp == BLOOD_DESKTOP_ERR_NO_APP, "open_file bg NO_APP");
+
+    blood_ui_desktop_test_set_has_app(1);
+    const char *missing = "/nonexistent-blood-ui-desktop-open-file-test-path";
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)missing, strlen(missing), 0, 0) == BLOOD_DESKTOP_ERR_FAILED, "open_file missing");
+
+    char tmpl[] = "/tmp/blood_desktop_open_file_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0, "mkstemp succeeded");
+    close(fd);
+    NSString *tmpStr = [NSString stringWithUTF8String:tmpl];
+
+    __block NSArray<NSString *> *lastArgs = nil;
+    __block NSString *lastApp = nil;
+    __block BOOL openerResult = YES;
+    blood_ui_desktop_test_set_file_opener(^BOOL(NSURL * _Nonnull fileURL, NSURL * _Nonnull appURL, NSArray<NSString *> * _Nonnull args) {
+        CHECK([NSThread isMainThread], "file opener must run on main thread");
+        CHECK(fileURL.isFileURL, "file opener must receive a file URL");
+        lastApp = appURL.lastPathComponent;
+        lastArgs = args;
+        return openerResult;
+    });
+
+    /* VS Code family uses --goto path:line:col. */
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Cursor.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 12, 3) == BLOOD_DESKTOP_OK, "open_file Cursor OK");
+    CHECK([lastApp isEqualToString:@"Cursor.app"], "Cursor app selected");
+    NSString *cursorArg = [NSString stringWithFormat:@"%@:12:3", tmpStr];
+    CHECK(lastArgs.count == 2 && [lastArgs[0] isEqualToString:@"--goto"] && [lastArgs[1] isEqualToString:cursorArg], "Cursor goto args");
+
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Visual Studio Code.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 7, 0) == BLOOD_DESKTOP_OK, "open_file VS Code OK");
+    NSString *vscodeArg = [NSString stringWithFormat:@"%@:7", tmpStr];
+    CHECK(lastArgs.count == 2 && [lastArgs[0] isEqualToString:@"--goto"] && [lastArgs[1] isEqualToString:vscodeArg], "VS Code goto args");
+
+    /* Zed and Sublime receive path:line:col directly. */
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Zed.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 9, 2) == BLOOD_DESKTOP_OK, "open_file Zed OK");
+    NSString *zedArg = [NSString stringWithFormat:@"%@:9:2", tmpStr];
+    CHECK(lastArgs.count == 1 && [lastArgs[0] isEqualToString:zedArg], "Zed goto args");
+
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Sublime Text.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 4, 0) == BLOOD_DESKTOP_OK, "open_file Sublime OK");
+    NSString *sublimeArg = [NSString stringWithFormat:@"%@:4", tmpStr];
+    CHECK(lastArgs.count == 1 && [lastArgs[0] isEqualToString:sublimeArg], "Sublime goto args");
+
+    /* Other editors open the file without arguments; line 0 also omits arguments. */
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/System/Applications/TextEdit.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 5, 1) == BLOOD_DESKTOP_OK, "open_file TextEdit OK");
+    CHECK(lastArgs.count == 0, "TextEdit no args");
+
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Cursor.app"];
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 0, 0) == BLOOD_DESKTOP_OK, "open_file no line OK");
+    CHECK(lastArgs.count == 0, "no line omits args");
+
+    openerResult = NO;
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 1, 1) == BLOOD_DESKTOP_ERR_FAILED, "open_file opener failure");
+    openerResult = YES;
+
+    /* No app association falls back to opening the file URL. */
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return nil;
+    });
+    __block NSString *fallbackPath = nil;
+    blood_ui_desktop_test_set_url_opener(^BOOL(NSURL * _Nonnull url) {
+        fallbackPath = url.path;
+        return YES;
+    });
+    CHECK(blood_ui_desktop_open_file((const uint8_t *)tmpl, strlen(tmpl), 0, 0) == BLOOD_DESKTOP_OK, "open_file fallback OK");
+    CHECK([fallbackPath isEqualToString:tmpStr], "fallback opened file URL");
+
+    /* Off-main call queues to the main queue. */
+    blood_ui_desktop_test_set_app_lookup(^NSURL * _Nullable(NSURL * _Nonnull fileURL) {
+        (void)fileURL;
+        return [NSURL fileURLWithPath:@"/Applications/Cursor.app"];
+    });
+    __block _Atomic int openedCount = 0;
+    blood_ui_desktop_test_set_file_opener(^BOOL(NSURL * _Nonnull fileURL, NSURL * _Nonnull appURL, NSArray<NSString *> * _Nonnull args) {
+        (void)fileURL; (void)appURL; (void)args;
+        CHECK([NSThread isMainThread], "bg file opener must run on main thread");
+        atomic_fetch_add_explicit(&openedCount, 1, memory_order_acq_rel);
+        return YES;
+    });
+    __block int32_t bgOpen = -999;
+    dispatch_semaphore_t semOpen = dispatch_semaphore_create(0);
+    const char *tmpPath = tmpl;
+    size_t tmpLen = strlen(tmpl);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        bgOpen = blood_ui_desktop_open_file((const uint8_t *)tmpPath, tmpLen, 2, 2);
+        dispatch_semaphore_signal(semOpen);
+    });
+    CHECK(dispatch_semaphore_wait(semOpen, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0, "bg open_file returned");
+    CHECK(bgOpen == BLOOD_DESKTOP_OK, "bg open_file OK once queued");
+    drain_main_queue();
+    CHECK(atomic_load_explicit(&openedCount, memory_order_acquire) == 1, "bg open_file ran on main");
+
+    unlink(tmpl);
+    blood_ui_desktop_test_reset();
+}
+
 int main(void) {
     @autoreleasepool {
         test_bundle_guard_and_nil_center();
         test_reveal_file_and_dismiss_notification();
+        test_open_file_editor_args();
         test_denial_recheck_restore_revoke_and_reset();
         test_duplicate_callbacks_errors_and_nil_settings();
         test_pending_queue_coalescing_and_cap();

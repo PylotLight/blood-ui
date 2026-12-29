@@ -153,6 +153,162 @@ test "PaneState find bar supports next prev wrap and case sensitivity" {
     assert count_cs == 1u64
 }
 
+test "Find bar whole-word and regex flags filter matches and report invalid patterns" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "cat scatter cat\r\nfoo123 bar\r\n", 10u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 20u64, mut actions)
+    s.set_find_query("cat")
+    let literal: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert literal == 3u64
+
+    s.toggle_find_whole_word()
+    let whole: u64 = match s.overlay {
+        .Find(fb) => if fb.whole_word && !fb.regex { fb.matches.len() } else { 99u64 },
+        _ => 0u64,
+    }
+    assert whole == 2u64
+    s.toggle_find_whole_word()
+    let back_literal: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert back_literal == 3u64
+
+    s.set_find_query("c.t")
+    let dot_literal: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert dot_literal == 0u64
+    s.toggle_find_regex()
+    let dot_regex: u64 = match s.overlay {
+        .Find(fb) => if fb.regex && !fb.regex_error { fb.matches.len() } else { 99u64 },
+        _ => 0u64,
+    }
+    assert dot_regex == 3u64
+
+    s.set_find_query("[0-9]+")
+    let digits: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert digits == 1u64
+
+    s.set_find_query("(")
+    let invalid: bool = match s.overlay {
+        .Find(fb) => fb.regex_error && fb.matches.len() == 0u64,
+        _ => false,
+    }
+    assert invalid
+    s.set_find_query("cat")
+    let recovered: u64 = match s.overlay {
+        .Find(fb) => if !fb.regex_error { fb.matches.len() } else { 0u64 },
+        _ => 0u64,
+    }
+    assert recovered == 3u64
+
+    // Case sensitivity composes with regex mode.
+    s.set_find_query("CAT")
+    s.toggle_find_case()
+    let upper_cs: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert upper_cs == 0u64
+    s.toggle_find_case()
+    let upper_ci: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert upper_ci == 3u64
+
+    // Whole-word and regex combine: `foo` in `foo123` is not a whole word.
+    s.set_find_query("cat|foo")
+    s.toggle_find_whole_word()
+    let combined: u64 = match s.overlay {
+        .Find(fb) => if fb.whole_word && fb.regex { fb.matches.len() } else { 99u64 },
+        _ => 0u64,
+    }
+    assert combined == 2u64
+}
+
+test "Find bar history navigates with Up Down, dedupes, and restores the draft" {
+    let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "alpha beta gamma", 10u64, mut actions)
+    let none: vt.KeyMods = vt.KeyMods.none()
+    s.handle_input(PaneInput.OpenFind, 20u64, mut actions)
+
+    s.set_find_query("alpha")
+    s.handle_input(set_key(.Enter, "", none), 21u64, mut actions)
+    assert s.find_history == ["alpha"]
+    s.set_find_query("beta")
+    s.handle_input(set_key(.Enter, "", none), 22u64, mut actions)
+    assert s.find_history == ["alpha", "beta"]
+
+    s.set_find_query("gamma")
+    s.handle_input(set_key(.Up, "", none), 23u64, mut actions)
+    assert s.find_history_pos == .Some(1u64)
+    assert (match s.overlay { .Find(fb) => fb.query, _ => "" }) == "beta"
+    s.handle_input(set_key(.Up, "", none), 24u64, mut actions)
+    assert s.find_history_pos == .Some(0u64)
+    assert (match s.overlay { .Find(fb) => fb.query, _ => "" }) == "alpha"
+    s.handle_input(set_key(.Up, "", none), 25u64, mut actions)
+    assert s.find_history_pos == .Some(0u64)
+    assert (match s.overlay { .Find(fb) => fb.query, _ => "" }) == "alpha"
+    s.handle_input(set_key(.Down, "", none), 26u64, mut actions)
+    assert s.find_history_pos == .Some(1u64)
+    assert (match s.overlay { .Find(fb) => fb.query, _ => "" }) == "beta"
+    s.handle_input(set_key(.Down, "", none), 27u64, mut actions)
+    assert s.find_history_pos is .None
+    assert (match s.overlay { .Find(fb) => fb.query, _ => "" }) == "gamma"
+
+    // Enter moves an existing query to the most recent slot.
+    s.set_find_query("alpha")
+    s.handle_input(set_key(.Enter, "", none), 28u64, mut actions)
+    assert s.find_history == ["beta", "alpha"]
+
+    // Escape pushes the current query and clears history navigation state.
+    s.set_find_query("beta")
+    s.handle_input(set_key(.Escape, "", none), 29u64, mut actions)
+    assert s.overlay is Overlay.None
+    assert s.find_history == ["alpha", "beta"]
+    assert s.find_history_pos is .None
+    assert s.find_history_draft == ""
+}
+
+test "Find bar regex maps soft-wrapped wide and scrollback matches" {
+    let s: PaneState = PaneState.new(4u64, 10u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n", 10u64, mut actions)
+    set_feed_str(mut s, "0123456789abcdefghi中\r\n", 20u64, mut actions)
+    s.handle_input(PaneInput.OpenFind, 30u64, mut actions)
+    s.toggle_find_regex()
+
+    s.set_find_query("l[0-7]")
+    let lines: u64 = match s.overlay { .Find(fb) => fb.matches.len(), _ => 0u64 }
+    assert lines == 8u64
+    let first_row: u64 = match s.overlay { .Find(fb) => fb.matches[0u64].abs_row, _ => 99u64 }
+    let last_row: u64 = match s.overlay { .Find(fb) => fb.matches[7u64].abs_row, _ => 99u64 }
+    assert first_row == 0u64 && last_row == 7u64
+
+    s.set_find_query("9a")
+    let across: bool = match s.overlay {
+        .Find(fb) => fb.matches.len() == 1u64
+            && fb.matches[0u64].abs_row == 8u64
+            && fb.matches[0u64].start_col == 9u64
+            && fb.matches[0u64].end_col == 11u64,
+        _ => false,
+    }
+    assert across
+
+    s.set_find_query("i中")
+    let wide_across: bool = match s.overlay {
+        .Find(fb) => fb.matches.len() == 1u64
+            && fb.matches[0u64].abs_row == 9u64
+            && fb.matches[0u64].start_col == 8u64
+            && fb.matches[0u64].end_col == 12u64,
+        _ => false,
+    }
+    assert wide_across
+
+    s.set_find_query("中")
+    let wide_wrap: bool = match s.overlay {
+        .Find(fb) => fb.matches.len() == 1u64
+            && fb.matches[0u64].abs_row == 10u64
+            && fb.matches[0u64].start_col == 0u64
+            && fb.matches[0u64].end_col == 2u64,
+        _ => false,
+    }
+    assert wide_wrap
+}
+
 test "PaneState safe paste prompts on newline control and bracket end and honors confirm cancel" {
     let s: PaneState = PaneState.new(10u64, 40u64, .Dark)
     let actions: Vec<PaneAction> = Vec.new<PaneAction>()
@@ -285,6 +441,49 @@ test "PaneState hovers and opens safe links and rejects unsafe URI schemes" {
     assert s.hover is .None
     s.handle_input(PaneInput.PointerDown { button: .Left, col: 4u64, row: 0u64, x_pt: 40.0, y_pt: 5.0, clicks: .Single, mods: cmd }, 50u64, mut actions)
     assert actions.len() == 0u64
+}
+
+test "PaneState link modifier and clickable-links toggle gate hover and open" {
+    let s: PaneState = PaneState.new(10u64, 80u64, .Dark)
+    let actions: Vec<PaneAction> = Vec.new<PaneAction>()
+    set_feed_str(mut s, "\x1b]8;;https://opencode.ai\x1b\\ok\x1b]8;;\x1b\\", 10u64, mut actions)
+    actions.clear()
+    let none: vt.KeyMods = vt.KeyMods.none()
+    let cmd: vt.KeyMods = vt.KeyMods { super_key: true, ..none }
+    let opt: vt.KeyMods = vt.KeyMods { alt: true, ..none }
+    let ctrl: vt.KeyMods = vt.KeyMods { ctrl: true, ..none }
+
+    s.link_modifier = .Opt
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: none }, 20u64, mut actions)
+    assert s.hover is .Some(_)
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: cmd }, 30u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: opt }, 40u64, mut actions)
+    assert actions.len() == 1u64
+    assert actions[0u64] is PaneAction.OpenLink(LinkTarget.Url("https://opencode.ai"))
+    actions.clear()
+
+    s.link_modifier = .Ctrl
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: opt }, 50u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: opt }, 51u64, mut actions)
+    actions.clear()
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: ctrl }, 60u64, mut actions)
+    assert actions.len() == 1u64
+    assert actions[0u64] is PaneAction.OpenLink(LinkTarget.Url("https://opencode.ai"))
+    actions.clear()
+
+    s.link_clicks_enabled = false
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: none }, 70u64, mut actions)
+    assert s.hover is .None
+    s.handle_input(PaneInput.PointerDown { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, clicks: .Single, mods: ctrl }, 80u64, mut actions)
+    assert actions.len() == 0u64
+    s.handle_input(PaneInput.PointerUp { button: .Left, col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: ctrl }, 81u64, mut actions)
+    actions.clear()
+
+    s.link_clicks_enabled = true
+    s.handle_input(PaneInput.PointerMove { col: 0u64, row: 0u64, x_pt: 5.0, y_pt: 5.0, mods: none }, 90u64, mut actions)
+    assert s.hover is .Some(_)
 }
 
 test "PaneState routes interactive typing inside Find and Enter inside SafePaste" {

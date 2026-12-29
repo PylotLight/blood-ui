@@ -230,6 +230,11 @@ priv fn all_blood_ui_syms() -> Vec<str> {
         "blood_ui_unwatch_fd",
         // OpenType font features (1; returns 0 when unsupported)
         "blood_ui_font_features",
+        // Panel animation and modifier-only hotkey permission (2; macOS)
+        "blood_ui_set_panel_animation",
+        "blood_ui_hotkey_permission",
+        // Shortcut-recorder key capture (1; macOS)
+        "blood_ui_set_key_capture",
     ]
 }
 
@@ -375,6 +380,9 @@ priv fn host_abi_probe_c() -> str {
     uint64_t (*f56)(uint64_t, uint64_t) = blood_ui_set_theme;
     uint64_t (*f58)(uint64_t, uint64_t, const uint8_t *, uint64_t) = blood_ui_font_features;
     void (*f59)(uint64_t) = blood_ui_wait;
+    uint64_t (*f60)(uint64_t, uint64_t) = blood_ui_set_panel_animation;
+    uint64_t (*f61)(uint64_t, uint64_t, uint64_t) = blood_ui_hotkey_permission;
+    uint64_t (*f62)(uint64_t, uint64_t) = blood_ui_set_key_capture;
     (void)f01; (void)f02; (void)f03; (void)f04; (void)f05; (void)f06; (void)f07; (void)f08;
     (void)f09; (void)f10; (void)f11; (void)f12; (void)f13; (void)f14; (void)f15; (void)f16;
     (void)f17; (void)f18; (void)f19; (void)f20; (void)f21; (void)f22; (void)f23; (void)f24;
@@ -382,7 +390,7 @@ priv fn host_abi_probe_c() -> str {
     (void)f33; (void)f34; (void)f35; (void)f36; (void)f37; (void)f38; (void)f39; (void)f40;
     (void)f41; (void)f42; (void)f43; (void)f44; (void)f45; (void)f46; (void)f47; (void)f48;
     (void)f49; (void)f50; (void)f51; (void)f52; (void)f53; (void)f54; (void)f55; (void)f56;
-    (void)f57; (void)f58; (void)f59;
+    (void)f57; (void)f58; (void)f59; (void)f60; (void)f61; (void)f62;
 }
 "#)
     s
@@ -1056,20 +1064,20 @@ test "SurfaceMode unified_toolbar and min_w_pt/min_h_pt defaults, headless live-
     }
 }
 
-test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 59 WindowHost symbols pass C23 ABI and export checks" {
+test "ui_host_abi_gen.h matches @derive(abi.C) byte-for-byte and all 62 WindowHost symbols pass C23 ABI and export checks" {
     assert ui.OVERLAY_HIT_CAP == ui.engine.MAX_CLIPS
     let syms = all_blood_ui_syms()
-    assert syms.len() == 59u64
+    assert syms.len() == 62u64
 
     let raw_svc: str = ui.C_for_WindowHost()
     assert raw_svc.contains("blood_ui_live_relayout_cb")
     assert !raw_svc.contains("set_external_texture") && !raw_svc.contains("blood_mac_")
     assert !raw_svc.contains("nswindow") && !raw_svc.contains("post_pass")
     let raw_syms = extract_extern_blood_ui_syms(raw_svc)
-    assert raw_syms.len() == 60u64
+    assert raw_syms.len() == 63u64
     let derived_header: str = ui.host_abi_c_header()
     let gen_syms = extract_extern_blood_ui_syms(derived_header)
-    assert gen_syms.len() == 59u64
+    assert gen_syms.len() == 62u64
     for i in 0u64..syms.len() {
         assert gen_syms[i] == syms[i]
     }
@@ -2436,7 +2444,7 @@ int main(void) {
                 src.clone(), "pkg/ui/mac/shell_mac.m", "pkg/ui/mac/metal_mac.m", "pkg/ui/mac/a11y_mac.m",
                 "-framework", "Cocoa", "-framework", "Metal", "-framework", "QuartzCore", "-framework", "CoreText",
                 "-framework", "ImageIO", "-framework", "UniformTypeIdentifiers", "-framework", "Carbon",
-                "-framework", "CoreVideo", "-framework", "IOSurface", "-o", bin.clone(),
+                "-framework", "CoreVideo", "-framework", "IOSurface", "-framework", "ServiceManagement", "-o", bin.clone(),
             ] { std.sys.arg(mut cmd, a) }
             let built = std.sys.Process.run_status(cmd)?
             assert built.status is std.sys.Exit.Code { code: 0 }

@@ -5953,6 +5953,24 @@ uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *fea
     return 0uLL;
 }
 
+// 48. blood_ui_set_panel_animation (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_set_panel_animation(uint64_t host, uint64_t duration_ms) {
+    (void)host; (void)duration_ms;
+    return 0uLL;
+}
+
+// 49. blood_ui_hotkey_permission (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_hotkey_permission(uint64_t host, uint64_t mods, uint64_t request) {
+    (void)host; (void)mods; (void)request;
+    return 0uLL;
+}
+
+// 50. blood_ui_set_key_capture (unsupported on Windows; returns 0 cleanly)
+uint64_t blood_ui_set_key_capture(uint64_t host, uint64_t enabled) {
+    (void)host; (void)enabled;
+    return 0uLL;
+}
+
 // 48. blood_ui_wait
 void blood_ui_wait(uint64_t wait_ms) {
     if (wait_ms == 0uLL || tl_win_in_live_cb || any_live_inbox_pending() ||

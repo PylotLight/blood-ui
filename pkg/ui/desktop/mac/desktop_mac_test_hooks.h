@@ -25,6 +25,10 @@ void blood_ui_desktop_test_set_pasteboard(id _Nullable pasteboard);
 void blood_ui_desktop_test_set_url_opener(BOOL (^ _Nullable opener)(NSURL * _Nonnull url));
 /* Overrides `[[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:]`; pass NULL to restore the real revealer. */
 void blood_ui_desktop_test_set_file_revealer(void (^ _Nullable revealer)(NSURL * _Nonnull url));
+/* Overrides `[[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:]`; pass NULL to restore the real lookup. */
+void blood_ui_desktop_test_set_app_lookup(NSURL * _Nullable (^ _Nullable lookup)(NSURL * _Nonnull fileURL));
+/* Overrides the final editor launch; pass NULL to restore the real `NSWorkspace` opener. */
+void blood_ui_desktop_test_set_file_opener(BOOL (^ _Nullable opener)(NSURL * _Nonnull fileURL, NSURL * _Nonnull appURL, NSArray<NSString *> * _Nonnull args));
 /* Resets notification auth state, delegate, click queue, result slots, and test hooks.
  * Must be called on the main thread when no other thread is calling into `desktop_mac.m`.
  */

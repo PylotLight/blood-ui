@@ -367,6 +367,7 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
         assert ui.desktop.MemoryDesktopCtrl.open_calls().is_empty()
         assert ui.desktop.MemoryDesktopCtrl.opened_urls().is_empty()
         assert ui.desktop.MemoryDesktopCtrl.revealed_files().is_empty()
+        assert ui.desktop.MemoryDesktopCtrl.opened_files().is_empty()
         assert ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
         assert ui.desktop.MemoryDesktopCtrl.dismissed_notifications().is_empty()
         assert ui.desktop.MemoryDesktopCtrl.badge_history().is_empty()
@@ -433,6 +434,37 @@ test "validate_reveal_path and validate_notification_identifier enforce bounds, 
     assert (try ui.desktop.validate_notification_identifier("")) is .Err(.InvalidInput { .. })
     assert (try ui.desktop.validate_notification_identifier(with_byte("a", 0u8, "b"))) is .Err(.InvalidInput { .. })
     assert (try ui.desktop.validate_notification_identifier(repeated_ascii(ui.desktop.MAX_INPUT_BYTES + 1u64, 'i'))) is .Err(.InvalidInput { .. })
+}
+
+test "validate_open_file enforces absolute paths and 1-based line and column" {
+    ui.desktop.validate_open_file("/tmp/a.txt", .None, .None)?
+    ui.desktop.validate_open_file("/tmp/a.txt", .Some(1u64), .None)?
+    ui.desktop.validate_open_file("/tmp/a.txt", .Some(12u64), .Some(3u64))?
+    ui.desktop.validate_open_file("C:\\dir\\a.txt", .Some(1u64), .Some(1u64))?
+    assert (try ui.desktop.validate_open_file("", .None, .None)) is .Err(.InvalidInput { .. })
+    assert (try ui.desktop.validate_open_file("relative/path", .None, .None)) is .Err(.InvalidInput { .. })
+    assert (try ui.desktop.validate_open_file(with_byte("/tmp/", 0u8, "a"), .None, .None)) is .Err(.InvalidInput { .. })
+    assert (try ui.desktop.validate_open_file("/tmp/a.txt", .Some(0u64), .None)) is .Err(.InvalidInput { .. })
+    assert (try ui.desktop.validate_open_file("/tmp/a.txt", .Some(1u64), .Some(0u64))) is .Err(.InvalidInput { .. })
+    assert (try ui.desktop.validate_open_file("/tmp/a.txt", .None, .Some(2u64))) is .Err(.InvalidInput { .. })
+}
+
+test "Host.Memory records open_file and clears it on reset" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(ui.desktop.Error.Failed { message: "boom" }))
+        assert (try ui.desktop.open_file("relative/path", .None, .None)) is .Err(.InvalidInput { .. })
+        assert (try ui.desktop.open_file("/tmp/fail.txt", .Some(1u64), .None)) is .Err(.Failed { .. })
+        assert ui.desktop.MemoryDesktopCtrl.opened_files().is_empty()
+
+        ui.desktop.open_file("/tmp/a.txt", .None, .None)?
+        ui.desktop.open_file("/tmp/b.txt", .Some(12u64), .Some(3u64))?
+        assert ui.desktop.MemoryDesktopCtrl.opened_files() == [
+            ui.desktop.OpenedFile { path: "/tmp/a.txt", line: .None, col: .None },
+            ui.desktop.OpenedFile { path: "/tmp/b.txt", line: .Some(12u64), col: .Some(3u64) },
+        ]
+        ui.desktop.MemoryDesktopCtrl.reset()
+        assert ui.desktop.MemoryDesktopCtrl.opened_files().is_empty()
+    }
 }
 
 test "Host.Memory records reveal_file and dismiss_notification, removes matching entries, and stays isolated" {
@@ -691,6 +723,9 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         assert (try ui.desktop.reveal_file("")) is .Err(.InvalidInput { .. })
         assert (try ui.desktop.reveal_file("relative/path")) is .Err(.InvalidInput { .. })
         assert (try ui.desktop.reveal_file(with_byte("/a", 0u8, "b"))) is .Err(.InvalidInput { .. })
+        assert (try ui.desktop.open_file("relative/path", .None, .None)) is .Err(.InvalidInput { .. })
+        assert (try ui.desktop.open_file("/tmp/a.txt", .Some(0u64), .None)) is .Err(.InvalidInput { .. })
+        assert (try ui.desktop.open_file("/tmp/a.txt", .None, .Some(1u64))) is .Err(.InvalidInput { .. })
         assert (try ui.desktop.dismiss_notification("")) is .Err(.InvalidInput { .. })
         assert (try ui.desktop.dismiss_notification(with_byte("x", 0u8, "y"))) is .Err(.InvalidInput { .. })
 
@@ -707,6 +742,7 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             assert (try ui.desktop.save_file(ui.desktop.SaveFileOptions {})) is .Err(.Unsupported)
             assert (try ui.desktop.open_url("https://example.com")) is .Err(.Unsupported)
             assert (try ui.desktop.reveal_file("/tmp/a.txt")) is .Err(.Unsupported)
+            assert (try ui.desktop.open_file("/tmp/a.txt", .Some(1u64), .Some(1u64))) is .Err(.Unsupported)
             assert (try ui.desktop.clipboard_read_files()) is .Err(.Unsupported)
             assert (try ui.desktop.clipboard_write_files(["/tmp/a.txt"])) is .Err(.Unsupported)
             assert (try ui.desktop.clipboard_read_png()) is .Err(.Unsupported)
@@ -717,6 +753,7 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             // avoid opening modal UI or Explorer, and check POSIX-path and mixed file/dir refusal.
             assert (try ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: true, can_choose_directories: true })) is .Err(.Unsupported)
             assert (try ui.desktop.reveal_file("/tmp/a.txt")) is .Err(.InvalidInput { .. })
+            assert (try ui.desktop.open_file("/tmp/a.txt", .None, .None)) is .Err(.Unsupported)
         }
 
         // Optional string fields are borrowed into DesktopSys without heap-cloning (>23-byte strings).

@@ -814,6 +814,28 @@ test "a11y_find_desc and view_pane reflect find-bar select-all highlight" {
     assert sel_red == 1u64
 }
 
+test "find counter and a11y desc expose whole-word regex and invalid-regex flags" {
+    let base: FindBar = FindBar { query: "abc", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false }
+    assert rn_format_find_counter(base) == "0/0  [aa] W .*"
+    assert a11y_find_desc(base) == "Find in terminal: abc, no matches"
+
+    let ww: FindBar = FindBar { query: "abc", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: true, whole_word: true }
+    assert rn_format_find_counter(ww) == "0/0  [Aa] [W] .*"
+    assert a11y_find_desc(ww) == "Find in terminal: abc, whole word, no matches"
+
+    let rx: FindBar = FindBar { query: "a.*", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, regex: true }
+    assert rn_format_find_counter(rx) == "0/0  [aa] W [.*]"
+    assert a11y_find_desc(rx) == "Find in terminal: a.*, regex, no matches"
+
+    let bad: FindBar = FindBar { query: "(", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, regex: true, regex_error: true }
+    assert rn_format_find_counter(bad) == "0/0  [aa] W [.*] [!]"
+    assert a11y_find_desc(bad) == "Find in terminal: (, regex, invalid regex, no matches"
+
+    let both: FindBar = FindBar { query: "abc", matches: Vec.new<vt.SearchMatch>(), active: 0u64, case_sensitive: false, whole_word: true, regex: true }
+    assert rn_format_find_counter(both) == "0/0  [aa] [W] [.*]"
+    assert a11y_find_desc(both) == "Find in terminal: abc, whole word, regex, no matches"
+}
+
 priv fn rnt_bytes_eq(buf: [u8], off: u64, ln: u64, want: str) -> bool {
     if ln != want.len() || off + ln > buf.len() { return false }
     let i: u64 = 0u64

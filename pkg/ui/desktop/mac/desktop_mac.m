@@ -37,6 +37,8 @@ static bool g_test_use_pasteboard = false;
 static id g_test_pasteboard = nil;
 static BOOL (^g_test_url_opener)(NSURL *url) = nil;
 static void (^g_test_file_revealer)(NSURL *url) = nil;
+static NSURL * _Nullable (^g_test_app_lookup)(NSURL *fileURL) = nil;
+static BOOL (^g_test_file_opener)(NSURL *fileURL, NSURL *appURL, NSArray<NSString *> *args) = nil;
 #endif
 
 static bool desktop_copy_utf8(
@@ -857,6 +859,119 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path_ptr, uint64_t path_len)
     }
 }
 
+/* ---- Open file in editor ---- */
+
+static bool desktop_contains_ci(NSString *haystack, NSString *needle) {
+    if (haystack == nil || needle == nil) return false;
+    return [haystack rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
+static bool desktop_is_vscode_family(NSString *bundleId, NSString *appName) {
+    if (bundleId != nil) {
+        if ([bundleId caseInsensitiveCompare:@"com.microsoft.VSCode"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.microsoft.VSCodeInsiders"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.vscodium"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.todesktop.230313mzl4w4u92"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.exafunction.windsurf"] == NSOrderedSame) {
+            return true;
+        }
+    }
+    return desktop_contains_ci(appName, @"visual studio code") ||
+           desktop_contains_ci(appName, @"cursor") ||
+           desktop_contains_ci(appName, @"windsurf") ||
+           desktop_contains_ci(appName, @"vscodium");
+}
+
+static bool desktop_is_zed_or_sublime(NSString *bundleId, NSString *appName) {
+    if (bundleId != nil) {
+        if ([bundleId caseInsensitiveCompare:@"dev.zed.Zed"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.sublimetext.4"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.sublimetext.3"] == NSOrderedSame ||
+            [bundleId caseInsensitiveCompare:@"com.sublimehq.SublimeText"] == NSOrderedSame) {
+            return true;
+        }
+    }
+    return desktop_contains_ci(appName, @"zed") || desktop_contains_ci(appName, @"sublime text");
+}
+
+/* Must run exclusively on the main queue/thread. */
+static int32_t desktop_open_file_on_main(NSString *path, uint64_t line, uint64_t col) {
+    if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
+    @try {
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            return BLOOD_DESKTOP_ERR_FAILED;
+        }
+        NSURL *fileURL = [NSURL fileURLWithPath:path];
+        if (fileURL == nil) return BLOOD_DESKTOP_ERR_FAILED;
+        NSURL *appURL = nil;
+#ifdef BLOOD_UI_DESKTOP_TESTING
+        if (g_test_app_lookup != nil) {
+            appURL = g_test_app_lookup(fileURL);
+        } else {
+            appURL = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:fileURL];
+        }
+#else
+        appURL = [[NSWorkspace sharedWorkspace] URLForApplicationToOpenURL:fileURL];
+#endif
+        if (appURL == nil) {
+            return desktop_open_url_on_main(fileURL) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+        }
+        NSString *bundleId = nil;
+        NSBundle *appBundle = [NSBundle bundleWithURL:appURL];
+        if (appBundle != nil) bundleId = appBundle.bundleIdentifier;
+        NSString *appName = appURL.lastPathComponent;
+        NSArray<NSString *> *args = @[];
+        if (line > 0) {
+            NSString *gotoArg = nil;
+            if (col > 0) {
+                gotoArg = [NSString stringWithFormat:@"%@:%llu:%llu", path, (unsigned long long)line, (unsigned long long)col];
+            } else {
+                gotoArg = [NSString stringWithFormat:@"%@:%llu", path, (unsigned long long)line];
+            }
+            if (desktop_is_vscode_family(bundleId, appName)) {
+                args = @[@"--goto", gotoArg];
+            } else if (desktop_is_zed_or_sublime(bundleId, appName)) {
+                args = @[gotoArg];
+            }
+        }
+#ifdef BLOOD_UI_DESKTOP_TESTING
+        if (g_test_file_opener != nil) {
+            return g_test_file_opener(fileURL, appURL, args) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+        }
+#endif
+        NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+        config.arguments = args;
+        [[NSWorkspace sharedWorkspace] openURLs:@[fileURL]
+                           withApplicationAtURL:appURL
+                                  configuration:config
+                              completionHandler:nil];
+        return BLOOD_DESKTOP_OK;
+    } @catch (__unused NSException *ex) {
+        return BLOOD_DESKTOP_ERR_FAILED;
+    }
+}
+
+int32_t blood_ui_desktop_open_file(const uint8_t *path_ptr, uint64_t path_len, uint64_t line, uint64_t col) {
+    if (path_len == 0) return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSString *path = nil;
+        if (!desktop_copy_utf8(path_ptr, path_len, false, BLOOD_DESKTOP_MAX_INPUT_BYTES, &path) ||
+            path == nil || path.length == 0 || ![path hasPrefix:@"/"]) {
+            return BLOOD_DESKTOP_ERR_INVALID_ARG;
+        }
+        if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
+        if ([NSThread isMainThread]) {
+            return desktop_open_file_on_main(path, line, col);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                (void)desktop_open_file_on_main(path, line, col);
+            }
+        });
+        return BLOOD_DESKTOP_OK;
+    }
+}
+
 /* ---- User notifications & click FIFO ---- */
 
 #define BLOOD_DESKTOP_PENDING_NOTIF_CAP 64
@@ -1411,6 +1526,14 @@ void blood_ui_desktop_test_set_file_revealer(void (^ _Nullable revealer)(NSURL *
     g_test_file_revealer = [revealer copy];
 }
 
+void blood_ui_desktop_test_set_app_lookup(NSURL * _Nullable (^ _Nullable lookup)(NSURL * _Nonnull fileURL)) {
+    g_test_app_lookup = [lookup copy];
+}
+
+void blood_ui_desktop_test_set_file_opener(BOOL (^ _Nullable opener)(NSURL * _Nonnull fileURL, NSURL * _Nonnull appURL, NSArray<NSString *> * _Nonnull args)) {
+    g_test_file_opener = [opener copy];
+}
+
 void blood_ui_desktop_test_reset(void) {
     ++g_notif_auth_epoch;
     g_notif_auth_in_flight = false;
@@ -1443,6 +1566,8 @@ void blood_ui_desktop_test_reset(void) {
     g_test_pasteboard = nil;
     g_test_url_opener = nil;
     g_test_file_revealer = nil;
+    g_test_app_lookup = nil;
+    g_test_file_opener = nil;
 }
 #endif
 
