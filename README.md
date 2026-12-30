@@ -1,8 +1,8 @@
 # blood-ui
 
-Dropfish's fork of the Blood v0.0.25 packages it consumes (`pkg/ui` and its
+Dropfish's fork of the Blood v0.0.27 packages it consumes (`pkg/ui` and its
 workspace-sibling dependency closure). The `pkg/` tree matches upstream Blood
-`v0.0.25` except for Dropfish's changes to `pkg/ui` (quick-terminal host hooks,
+`v0.0.27` except for Dropfish's changes to `pkg/ui` (quick-terminal host hooks,
 menu actions, glass controls, notifications, launch-at-login, updates,
 links/search, and perf/reliability hooks). See `NOTICE.md` for attribution and
 `git log` for the Dropfish commits.
@@ -10,6 +10,7 @@ links/search, and perf/reliability hooks). See `NOTICE.md` for attribution and
 Tags:
 
 - `v0.0.25-dropfish.1` — Blood v0.0.25 packages + Dropfish `pkg/ui` changes through patch 0016.
+- `v0.0.27-dropfish.1` — rebased onto Blood v0.0.27 (`635fdfc3b31d20361847ba01d5da6d3fd8193937`), keeping both upstream `blood_ui_show_alert` and Dropfish's `pkg/ui` host hooks and find-bar flags.
 - `v0.0.25-dropfish.2` — adds the patch 0017 `pkg/ui/mac/shell_mac.m` changes (config watch, occlusion, log level, crash handler) and fixes the crash-handler warning so the fork's tests compile with `-Werror`.
 
 ## Updating from a new Blood release
