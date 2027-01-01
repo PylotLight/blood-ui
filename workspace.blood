@@ -1,4 +1,4 @@
-/// Dropfish's fork of the Blood v0.0.27 package closure used by the app.
+/// Dropfish's fork of the Blood v0.0.30 package closure used by the app.
 /// Lists the exact closure so workspace-sibling dependencies resolve inside this
 /// repository without pulling in unrelated Blood packages.
 Workspace {
